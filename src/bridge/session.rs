@@ -2432,8 +2432,18 @@ mod tests {
         record.save(&path).unwrap();
 
         let result = worker.recover_adapter(&state, &mut record, &path, |_, _| {
-            let _lock = journal::try_lock(&state.root.join("agents.lock"))
-                .expect("native reattach must not hold the profile agent lock");
+            // A sibling test can fork before the lock is dropped and inherit it until exec.
+            // Bound the wait so a lock held across reattach still fails this test.
+            let lock_state = state.clone();
+            let (acquired, wait) = std::sync::mpsc::sync_channel(1);
+            let probe = thread::spawn(move || {
+                let _ = acquired.send(lock_state.lock_agents());
+            });
+            let _lock = wait
+                .recv_timeout(Duration::from_secs(1))
+                .expect("native reattach must release the profile agent lock")
+                .expect("the profile agent lock must be usable");
+            probe.join().unwrap();
             let mut edited = state.agent("fixture").unwrap();
             edited.revision += 1;
             journal::save(&state.root.join("agents.json"), &vec![edited]).unwrap();
