@@ -11,11 +11,21 @@
     },
     "incompatible": {
       "type": "boolean"
+    },
+    "sample": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": {
+          "$ref": "#/$defs/RunCell"
+        }
+      }
     }
   },
   "required": [
     "incompatible",
-    "affected"
+    "affected",
+    "sample"
   ],
   "$defs": {
     "ResearchAffectedWork": {
@@ -50,6 +60,33 @@
         "list",
         "query",
         "dataset"
+      ]
+    },
+    "RunCell": {
+      "description": "Cell encoding shared by the browser, CLI and Remote MCP.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number",
+          "format": "double"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "type": "null"
+        }
       ]
     }
   }

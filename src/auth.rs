@@ -135,7 +135,16 @@ impl Profile {
 }
 
 fn profile_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!("profile-{name}.json"))
+    // An escaped uppercase letter stays distinct on case-insensitive filesystems.
+    // The escape character is disallowed in profile names.
+    let mut encoded = String::with_capacity(name.len());
+    for character in name.chars() {
+        if character.is_ascii_uppercase() {
+            encoded.push('~');
+        }
+        encoded.push(character.to_ascii_lowercase());
+    }
+    dir.join(format!("profile-{encoded}.json"))
 }
 
 fn parse_origin(raw: &str) -> Result<Url> {
@@ -249,7 +258,7 @@ impl<'a> Session<'a> {
             ("scope", "irich.connect offline_access"),
         ]);
         if no_browser || open::that_detached(authorize.as_str()).is_err() {
-            eprintln!("Open this authorization URL in your browser:\n{authorize}");
+            eprintln!("Open this authorization URL in a browser on this machine:\n{authorize}");
         } else {
             eprintln!("Waiting for browser authorization at {issuer}.");
         }

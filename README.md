@@ -14,9 +14,9 @@ irich whoami --json
 
 Login opens the i.rich consent screen in a browser. Select the permissions needed by your workflow. Query execution uses `queries.read` and `queries.run`, saved definitions use `queries.write`, Datasets use `datasets.read` and `datasets.write`, and backfills use `history.backfill`. Sensitive data has a separate `datasets.sensitive` permission. The service checks every request against the current grant and the source's rights.
 
-The CLI uses a temporary IPv4 loopback callback and PKCE S256. Use `login --no-browser` to open the printed URL manually. Credentials live in macOS Keychain, Windows Credential Manager or a Secret Service on compatible Linux desktop sessions. The CLI reports an error if that store is unavailable or locked. It refreshes the active connection automatically. `irich logout` revokes the connection and removes its local credential. The CLI connection appears separately in i.rich Connected agents.
+The CLI uses a temporary IPv4 loopback callback and PKCE S256. Use `login --no-browser` to open the printed URL in a browser on the same machine. Credentials live in macOS Keychain, Windows Credential Manager or a Secret Service on compatible Linux desktop sessions. The CLI reports an error if that store is unavailable or locked. It refreshes the active connection automatically. `irich logout` revokes the connection and removes its local credential. The CLI connection appears separately in i.rich Connected agents.
 
-The default origin is `https://i.rich`. A profile selects an independent session and an optional saved origin. Only the origin is written to the profile file. Use `--origin` to override it for one invocation.
+The default origin is `https://i.rich`. A case-sensitive profile name selects an independent session and an optional saved origin. Only the origin is written to the profile file. Use `--origin` to override it for one invocation.
 
 ```sh
 irich --profile staging --origin https://research.example.org profile set
@@ -66,7 +66,7 @@ irich dataset append wallet_clusters daily.parquet --yes --json
 irich dataset upsert wallet_clusters corrections.parquet --yes --json
 ```
 
-The four commands stream the input for inspection before attempting to create a version. In a terminal, you can review the sample and schema before confirming. For noninteractive use, pass `--yes` to approve the import explicitly, or use `dataset inspect FILE --json` and `dataset commit --file command.json --yes`. The separate commit takes a complete [ImportCommand](contracts/schemas/ImportCommand.json), including the returned upload ID and an operation ID. Reuse that operation ID only for the same command.
+The four commands stream the input for inspection before attempting to create a version. At the confirmation prompt, the terminal shows the chosen schema and a sample converted using that schema. The preview stays in the terminal when stdout or stderr is redirected. For noninteractive use, pass `--yes` to approve the import explicitly, or use `dataset inspect FILE --json` and `dataset commit --file command.json --yes`. The separate commit takes a complete [ImportCommand](contracts/schemas/ImportCommand.json), including the returned upload ID and an operation ID. Reuse that operation ID only for the same command.
 
 A new Dataset can use the inferred schema or take a `DataSchema` JSON file with `--schema`. Declare the key in the schema before using upsert. Update, append and upsert use the current schema unless you provide `--schema`. The service requires browser confirmation for incompatible replacements. `--provenance` accepts author-supplied source and methodology, including references to i.rich exports. Import i.rich CSV exports with `--irich-csv`. For other CSV input, empty fields represent NULL by default. Use `--csv-preserve-empty` for empty strings or set the null marker with `--csv-null`.
 

@@ -350,63 +350,114 @@ impl ImportOptions {
         if let Some(provenance) = provenance {
             command["provenance"] = provenance;
         }
+        let check_impact = target.is_some();
         if let Some(target) = target {
             command["expected_revision"] = revision(&target.current)?.into();
             command["target"] = json!({"kind":"dataset", "id":target.id, "version":"latest"});
-            let impact = api.post(&["imports", upload, "impact"], &command)?;
-            if impact["incompatible"] == true {
-                eprintln!("Schema impact {impact}");
-                return Err(Error::new(
-                    6,
-                    "schema_confirmation_required",
-                    "Confirm incompatible Dataset replacements on the i.rich website.",
-                ));
-            }
         }
         eprintln!(
             "Inspected upload {upload} with {} rows.",
             inspection.response["rows"]
         );
-        if !self.yes && io::stdin().is_terminal() {
-            // Interactive preview goes to stderr so stdout still carries only the final receipt.
-            eprintln!(
-                "{}",
-                serde_json::to_string_pretty(&inspection.response).unwrap_or_default()
-            );
-            eprintln!("Schema to commit {}", command["schema"]);
-        }
-        confirm(
-            self.yes,
-            "Commit this upload?",
-            "Pass --yes to approve a noninteractive import, or use dataset inspect and dataset commit.",
-        )?;
-        api.post(&["imports", upload, "commit"], &command)
+        commit_import(api, &command, self.yes, check_impact)
     }
 }
 
+pub fn commit_inspected(api: &Api, command: &Value, yes: bool) -> Result<Value> {
+    // A replay with explicit approval goes straight to commit, where the
+    // service can return the original receipt even if the upload has expired.
+    commit_import(api, command, yes, false)
+}
+
+fn commit_import(api: &Api, command: &Value, yes: bool, check_impact: bool) -> Result<Value> {
+    let upload = command["upload"]
+        .as_str()
+        .ok_or_else(|| Error::usage("The ImportCommand must have an upload ID."))?;
+    let mut terminal = ConfirmationTerminal::open(
+        yes,
+        "Pass --yes to approve a noninteractive import, or use dataset inspect and dataset commit.",
+    )?;
+    if check_impact || terminal.is_some() {
+        let impact = api.post(&["imports", upload, "impact"], command)?;
+        if impact["incompatible"] == true {
+            return Err(Error::new(
+                6,
+                "schema_confirmation_required",
+                "Confirm incompatible Dataset replacements on the i.rich website.",
+            ));
+        }
+        if let Some(terminal) = &mut terminal {
+            let sample = impact
+                .get("sample")
+                .filter(|sample| sample.is_array())
+                .ok_or_else(|| {
+                    Error::protocol("The import review is missing its normalized sample.")
+                })?;
+            terminal.show_import(&command["schema"], sample)?;
+            terminal.confirm("Commit this upload?")?;
+        }
+    }
+    api.post(&["imports", upload, "commit"], command)
+}
+
 pub fn confirm(yes: bool, prompt: &str, hint: &str) -> Result<()> {
-    if yes {
-        return Ok(());
+    if let Some(mut terminal) = ConfirmationTerminal::open(yes, hint)? {
+        terminal.confirm(prompt)?;
     }
-    if !io::stdin().is_terminal() {
-        return Err(Error::usage(hint));
+    Ok(())
+}
+
+struct ConfirmationTerminal {
+    output: File,
+}
+
+impl ConfirmationTerminal {
+    fn open(yes: bool, hint: &str) -> Result<Option<Self>> {
+        if yes {
+            return Ok(None);
+        }
+        if !io::stdin().is_terminal() {
+            return Err(Error::usage(hint));
+        }
+        #[cfg(unix)]
+        let path = "/dev/tty";
+        #[cfg(windows)]
+        let path = "CONOUT$";
+        let output = File::options().write(true).open(path).map_err(|_| {
+            Error::local("Could not open the controlling terminal for confirmation.")
+        })?;
+        if !output.is_terminal() {
+            return Err(Error::usage(hint));
+        }
+        Ok(Some(Self { output }))
     }
-    eprint!("{prompt} [y/N] ");
-    io::stderr()
-        .flush()
-        .map_err(|_| Error::local("Could not display the confirmation prompt."))?;
-    let mut answer = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut answer)
-        .map_err(|_| Error::local("Could not read confirmation."))?;
-    if answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes") {
-        Ok(())
-    } else {
-        Err(Error::new(
-            9,
-            "confirmation_declined",
-            "Confirmation declined.",
-        ))
+
+    fn show_import(&mut self, schema: &Value, sample: &Value) -> Result<()> {
+        writeln!(
+            self.output,
+            "Schema to commit {schema}
+Normalized sample {sample}"
+        )
+        .map_err(|_| Error::local("Could not display the import review."))
+    }
+
+    fn confirm(&mut self, prompt: &str) -> Result<()> {
+        write!(self.output, "{prompt} [y/N] ")
+            .and_then(|()| self.output.flush())
+            .map_err(|_| Error::local("Could not display the confirmation prompt."))?;
+        let mut answer = String::new();
+        io::stdin()
+            .lock()
+            .read_line(&mut answer)
+            .map_err(|_| Error::local("Could not read confirmation."))?;
+        if answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes") {
+            Ok(())
+        } else {
+            Err(Error::new(
+                9,
+                "confirmation_declined",
+                "Confirmation declined.",
+            ))
+        }
     }
 }

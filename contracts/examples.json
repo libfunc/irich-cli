@@ -65,6 +65,11 @@
     "expires_at": 1800000000,
     "sample": [{"amount": "42"}]
   },
+  "import_impact": {
+    "incompatible": false,
+    "affected": [],
+    "sample": [{"amount": "0042"}]
+  },
   "commit_upload": {
     "upload": "AAAAAAAAAAAAAAAAAAAAAw",
     "operation_id": "AAAAAAAAAAAAAAAAAAAABA",

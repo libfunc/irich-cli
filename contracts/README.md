@@ -60,7 +60,7 @@ All HTTP routes below are relative to `/api/research`. JSON keys are snake_case.
 - Text, booleans, finite float values, nullable strings and null have their ordinary JSON representations. Dates use ISO dates and timestamps use RFC 3339. Integers and fixed-point decimals in rows are strings, preserving exact values.
 - `ResearchRef.version` is either `"latest"` or `{"version":3}` in JSON bodies. When reading a Dataset's later page, send the actual `version` returned alongside the first page.
 - An HTTP 200 run response can describe failed, partial, cancelled or running work. Inspect the `status`, `issue`, coverage and sample flags. Read rows via the rows route.
-- Inspect an upload before committing it. Reuse an operation ID only for the same exact command. The returned upload expires and belongs to the account that uploaded it.
+- Inspect an upload before committing it. The impact response includes a sample of up to 100 staged rows converted using the submitted schema, CSV dialect and NULL rule. It samples the uploaded file for every update mode. Commit still validates the complete file and any merge. The session or connection revision that staged the upload can review and commit it before expiry. An older staged upload without an initiator can still be committed by its owner and has an empty impact sample. Reuse an operation ID only for the same exact command.
 - The JSON control body limit is 2 MiB. The default upload file limit is 100 MiB. Set the proxy's import limit to match an adjusted backend limit. Upload bytes use the selected file format directly.
 - Store bearer credentials outside URLs and request examples. Private result bodies and attachments use `Cache-Control: no-store`.
 

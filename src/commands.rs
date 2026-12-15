@@ -13,8 +13,8 @@ use crate::{
     auth::{Profile, Session, operation},
     check_interrupt,
     files::{
-        Destination, Format, ImportMode, ImportOptions, ImportTarget, UploadInput, confirm,
-        read_json_object, read_text,
+        Destination, Format, ImportMode, ImportOptions, ImportTarget, UploadInput,
+        commit_inspected, confirm, read_json_object, read_text,
     },
 };
 
@@ -513,19 +513,22 @@ impl CatalogCommand {
                 version,
             } => {
                 let get = |kind: SchemaKind| {
-                    let id = match kind {
-                        SchemaKind::Query => lookup(api, "queries", name)?.0,
-                        SchemaKind::Dataset => lookup(api, "datasets", name)?.0,
+                    let schema = |id: &str| {
+                        let mut params = vec![("kind", kind.wire().into()), ("id", id.to_owned())];
+                        params.extend(number("version", *version));
+                        api.get(&["schema"], &params)
+                    };
+                    let group = match kind {
+                        SchemaKind::Query => "queries",
+                        SchemaKind::Dataset => "datasets",
                         _ if version.is_some() => {
                             return Err(Error::usage(
                                 "Only saved queries and Datasets have numbered versions.",
                             ));
                         }
-                        _ => name.clone(),
+                        _ => return schema(name),
                     };
-                    let mut params = vec![("kind", kind.wire().into()), ("id", id)];
-                    params.extend(number("version", *version));
-                    api.get(&["schema"], &params)
+                    resolve(api, group, name, schema).map(|(_, value)| value)
                 };
                 if let Some(kind) = kind {
                     return get(*kind);
@@ -551,7 +554,7 @@ impl QueryCommand {
                 api.post(&[group], &json!({"spec":spec, "expected_revision":0, "operation_id":operation()?}))
             }
             Self::Update { name, definition, title, methodology, expected_revision, confirm_publication } => {
-                let (id, current) = lookup(api, group, name)?;
+                let (id, current) = lookup(api, group, name, None)?;
                 let title = title.as_deref().or_else(|| definition.file.as_ref().and_then(|_| current["head"]["title"].as_str()));
                 let methodology = methodology.as_deref().or_else(|| definition.file.as_ref().and_then(|_| current["methodology"].as_str()));
                 let spec = definition.spec(title, methodology, &Value::Null)?;
@@ -560,11 +563,11 @@ impl QueryCommand {
             }
             Self::Versions(target) => list_versions(api, group, target),
             Self::Fork(target) => {
-                let (id, _) = lookup(api, group, &target.name)?;
+                let (id, _) = lookup(api, group, &target.name, target.version)?;
                 api.post(&[group, &id, "fork"], &json!({"version":target.version, "operation_id":operation()?}))
             }
             Self::Restore { name, version, confirm_publication, approval } => {
-                let (id, current) = lookup(api, group, name)?;
+                let (id, current) = lookup(api, group, name, None)?;
                 confirm(approval.yes, "Restore this query version?", "Pass --yes to confirm a noninteractive restore.")?;
                 api.post(&[group, &id, "versions", &version.to_string(), "restore"],
                     &json!({"expected_revision":revision(&current)?, "operation_id":operation()?, "confirm_publication":confirm_publication}))
@@ -593,7 +596,7 @@ impl Run {
             .transpose()?
             .unwrap_or_else(|| json!({}));
         let input = if let Some(query) = &self.query {
-            let (id, _) = lookup(api, "queries", query)?;
+            let (id, _) = lookup(api, "queries", query, self.version)?;
             json!({"kind":"saved", "reference":reference("query", &id, self.version)})
         } else {
             let definition = Definition {
@@ -642,10 +645,12 @@ impl DatasetCommand {
             Self::Get(target) => get_object(api, group, target),
             Self::Versions(target) => list_versions(api, group, target),
             Self::Preview { target, cursor } => {
-                let (id, _) = lookup(api, group, &target.name)?;
                 let mut query = number("version", target.version);
                 query.extend(number("cursor", *cursor));
-                api.get(&[group, &id, "preview"], &query)
+                resolve(api, group, &target.name, |id| {
+                    api.get(&[group, id, "preview"], &query)
+                })
+                .map(|(_, value)| value)
             }
             Self::Upload {
                 input,
@@ -657,23 +662,14 @@ impl DatasetCommand {
             Self::Upsert(input) => input.execute(api, ImportMode::Upsert),
             Self::Inspect(input) => Ok(input.inspect(api)?.response),
             Self::Commit { file, approval } => {
-                let command = read_json_object(file)?;
-                let id = command["upload"]
-                    .as_str()
-                    .ok_or_else(|| Error::usage("The ImportCommand must have an upload ID."))?;
-                confirm(
-                    approval.yes,
-                    "Commit the inspected upload?",
-                    "Pass --yes to confirm a noninteractive commit.",
-                )?;
-                api.post(&["imports", id, "commit"], &command)
+                commit_inspected(api, &read_json_object(file)?, approval.yes)
             }
             Self::Download {
                 target,
                 columns,
                 destination,
             } => {
-                let (id, _) = lookup(api, group, &target.name)?;
+                let (id, _) = lookup(api, group, &target.name, target.version)?;
                 destination.dataset(
                     api,
                     reference("dataset", &id, target.version),
@@ -681,14 +677,14 @@ impl DatasetCommand {
                 )
             }
             Self::Copy { source, name } => {
-                let (id, _) = lookup(api, group, &source.name)?;
+                let (id, _) = lookup(api, group, &source.name, source.version)?;
                 api.post(&[group, &id, "copy"], &json!({"source":reference("dataset", &id, source.version), "title":name, "operation_id":operation()?}))
             }
             Self::Refresh {
                 name,
                 confirm_partial,
             } => {
-                let (id, current) = lookup(api, group, name)?;
+                let (id, current) = lookup(api, group, name, None)?;
                 api.post(&["refresh"], &json!({"target":reference("dataset", &id, None), "expected_revision":revision(&current)?,
                     "operation_id":operation()?, "confirm_partial":confirm_partial}))
             }
@@ -697,7 +693,7 @@ impl DatasetCommand {
                 version,
                 approval,
             } => {
-                let (id, current) = lookup(api, group, name)?;
+                let (id, current) = lookup(api, group, name, None)?;
                 confirm(
                     approval.yes,
                     "Restore this Dataset version?",
@@ -714,7 +710,7 @@ impl DatasetCommand {
                 version,
                 unpin,
             } => {
-                let (id, current) = lookup(api, group, name)?;
+                let (id, current) = lookup(api, group, name, None)?;
                 api.put(
                     &[group, &id, "versions", &version.to_string(), "pin"],
                     &json!({"expected_revision":revision(&current)?, "pinned":!unpin}),
@@ -727,7 +723,7 @@ impl DatasetCommand {
 
 impl ExistingImport {
     fn execute(&self, api: &Api, mode: ImportMode) -> Result<Value> {
-        let (id, current) = lookup(api, "datasets", &self.name)?;
+        let (id, current) = lookup(api, "datasets", &self.name, None)?;
         let name = string(&current["head"], "title")?.to_owned();
         self.options.commit(
             api,
@@ -775,9 +771,18 @@ impl HistoryCommand {
     }
 }
 
-/// Opaque IDs are accepted directly. A missing object may be selected by one exact library title.
-fn lookup(api: &Api, group: &str, selector: &str) -> Result<(String, Value)> {
-    let get = |id| api.get(&[group, id], &[]);
+fn lookup(api: &Api, group: &str, selector: &str, version: Option<u32>) -> Result<(String, Value)> {
+    let query = number("version", version);
+    resolve(api, group, selector, |id| api.get(&[group, id], &query))
+}
+
+/// Try the requested operation by opaque ID, then resolve a unique library title.
+fn resolve(
+    api: &Api,
+    group: &str,
+    selector: &str,
+    get: impl Fn(&str) -> Result<Value>,
+) -> Result<(String, Value)> {
     match get(selector) {
         Ok(value) => return Ok((selector.to_owned(), value)),
         Err(error) if error.exit == 5 => (),
@@ -822,21 +827,22 @@ fn lookup(api: &Api, group: &str, selector: &str) -> Result<(String, Value)> {
 }
 
 fn get_object(api: &Api, group: &str, target: &Versioned) -> Result<Value> {
-    let (id, latest) = lookup(api, group, &target.name)?;
-    match target.version {
-        Some(version) => api.get(&[group, &id], &number("version", Some(version))),
-        None => Ok(latest),
-    }
+    lookup(api, group, &target.name, target.version).map(|(_, value)| value)
 }
 
 fn list_versions(api: &Api, group: &str, target: &Versions) -> Result<Value> {
-    let (id, _) = lookup(api, group, &target.name)?;
-    api.get(&[group, &id, "versions"], &number("before", target.before))
+    let query = number("before", target.before);
+    resolve(api, group, &target.name, |id| {
+        api.get(&[group, id, "versions"], &query)
+    })
+    .map(|(_, value)| value)
 }
 
 fn affected(api: &Api, group: &str, name: &str) -> Result<Value> {
-    let (id, _) = lookup(api, group, name)?;
-    api.get(&[group, &id, "affected"], &[])
+    resolve(api, group, name, |id| {
+        api.get(&[group, id, "affected"], &[])
+    })
+    .map(|(_, value)| value)
 }
 
 fn reference(kind: &str, id: &str, version: Option<u32>) -> Value {
@@ -922,8 +928,12 @@ fn notice_rows(value: &Value, count: usize) {
     if value["preview_limited"] == true {
         eprintln!("The preview row limit was reached.");
     }
-    if !value["next_cursor"].is_null() {
-        eprintln!("Next cursor {}", value["next_cursor"]);
+    if let Some(cursor) = value["next_cursor"].as_u64() {
+        if let Some(version) = value["dataset"]["version"].as_u64() {
+            eprintln!("Next page: pass --version {version} --cursor {cursor} to dataset preview.");
+        } else {
+            eprintln!("Next cursor {cursor}");
+        }
     }
 }
 

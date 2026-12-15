@@ -117,6 +117,7 @@ fn server_examples_match_the_exported_json_schemas() {
         ("ready_preview", "RunPage"),
         ("import_csv_query", "ResearchImportQuery"),
         ("inspected_upload", "ImportPreview"),
+        ("import_impact", "ResearchImportImpact"),
         ("commit_upload", "ImportCommand"),
         ("export_run", "ResearchExportRequest"),
         ("request_history", "HistoryBackfillRequest"),
@@ -526,7 +527,10 @@ fn dataset_download_resolves_a_title_across_pages_and_projects_the_pinned_versio
     let temp = tempfile::tempdir().unwrap();
     let credential = session(&mut http);
     let title = http
-        .mock("GET", "/api/research/datasets/Synthetic%20dataset")
+        .mock(
+            "GET",
+            "/api/research/datasets/Synthetic%20dataset?version=3",
+        )
         .with_status(404)
         .create();
     let first = http
@@ -536,8 +540,13 @@ fn dataset_download_resolves_a_title_across_pages_and_projects_the_pinned_versio
     let next = http.mock("GET", "/api/research/datasets?cursor=page+2")
         .with_body(r#"{"items":[{"id":"opaque-dataset-id","kind":"dataset","title":"Synthetic dataset","version":3,"visibility":"private"}]}"#).create();
     let metadata = http
-        .mock("GET", "/api/research/datasets/opaque-dataset-id")
+        .mock("GET", "/api/research/datasets/opaque-dataset-id?version=3")
         .with_body(fixture()["saved_dataset_metadata"].to_string())
+        .create();
+    let latest = http
+        .mock("GET", "/api/research/datasets/opaque-dataset-id")
+        .expect(0)
+        .with_status(403)
         .create();
     let attachment = b"amount\n42\n";
     let export = http.mock("POST", "/api/research/exports")
@@ -575,6 +584,7 @@ fn dataset_download_resolves_a_title_across_pages_and_projects_the_pinned_versio
     first.assert();
     next.assert();
     metadata.assert();
+    latest.assert();
     export.assert();
 }
 
@@ -648,4 +658,153 @@ fn history_coverage_and_explicit_job_start_use_different_routes() {
     credential.assert();
     coverage.assert();
     start.assert();
+}
+
+#[test]
+fn profile_names_stay_distinct_on_case_insensitive_filesystems() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = |name: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_irich"));
+        cmd.env("IRICH_CONFIG_DIR", temp.path())
+            .args(["--profile", name, "--json"]);
+        cmd
+    };
+    let profiles = [
+        ("work", "https://lower.example"),
+        ("Work", "https://upper.example"),
+    ];
+    for (name, origin) in profiles {
+        assert_eq!(
+            success(
+                profile(name)
+                    .args(["--origin", origin, "profile", "set"])
+                    .output()
+                    .unwrap()
+            )["origin"],
+            origin
+        );
+    }
+    let distinct = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_ascii_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(distinct.len(), profiles.len());
+    for (name, origin) in profiles {
+        assert_eq!(
+            success(profile(name).args(["profile", "show"]).output().unwrap())["origin"],
+            origin
+        );
+    }
+}
+
+#[test]
+fn batch_schema_changes_keep_the_impact_sample_out_of_stderr() {
+    let mut http = Server::new();
+    let temp = tempfile::tempdir().unwrap();
+    let credential = session(&mut http);
+    let file = temp.path().join("sensitive.csv");
+    std::fs::write(&file, "private\nnever-logged\n").unwrap();
+    let metadata = http
+        .mock("GET", "/api/research/datasets/opaque-dataset-id")
+        .with_body(fixture()["saved_dataset_metadata"].to_string())
+        .create();
+    let mut inspected = fixture()["inspected_upload"].clone();
+    inspected["sample"] = json!([{"private":"untyped-private-value"}]);
+    let upload = inspected["id"].as_str().unwrap();
+    let inspect = http
+        .mock("POST", "/api/research/imports?format=csv")
+        .with_status(201)
+        .with_body(inspected.to_string())
+        .create();
+    let impact = http
+        .mock(
+            "POST",
+            format!("/api/research/imports/{upload}/impact").as_str(),
+        )
+        .with_body(r#"{"incompatible":true,"affected":[],"sample":[{"private":"never-logged"}]}"#)
+        .create();
+    let output = command(&http.url(), &http.url(), &temp)
+        .args(["dataset", "update", "opaque-dataset-id"])
+        .arg(&file)
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("schema_confirmation_required"));
+    assert!(!stderr.contains("never-logged"));
+    assert!(!stderr.contains("untyped-private-value"));
+    credential.assert();
+    metadata.assert();
+    inspect.assert();
+    impact.assert();
+}
+
+#[test]
+fn saved_query_run_resolves_the_requested_version_before_submission() {
+    let mut http = Server::new();
+    let temp = tempfile::tempdir().unwrap();
+    let credential = session(&mut http);
+    let latest = http
+        .mock("GET", "/api/research/queries/opaque-query-id")
+        .with_status(403)
+        .expect(0)
+        .create();
+    let pinned = http
+        .mock("GET", "/api/research/queries/opaque-query-id?version=3")
+        .with_body(r#"{"version":3}"#)
+        .create();
+    let mut request = fixture()["run_saved"].clone();
+    request["input"]["reference"]["version"] = json!({"version":3});
+    request["parameters"] = json!({});
+    let run = http
+        .mock("POST", "/api/research/runs")
+        .match_body(Matcher::Json(request))
+        .with_status(202)
+        .with_body(json!({"id":RUN_ID,"status":"queued","expires_at":4102444800u64}).to_string())
+        .create();
+    let output = command(&http.url(), &http.url(), &temp)
+        .args([
+            "query",
+            "run",
+            "opaque-query-id",
+            "--version",
+            "3",
+            "--detach",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(success(output)["id"], RUN_ID);
+    credential.assert();
+    latest.assert();
+    pinned.assert();
+    run.assert();
+}
+
+#[test]
+fn dataset_preview_includes_the_pinned_version_in_the_continuation() {
+    let mut http = Server::new();
+    let temp = tempfile::tempdir().unwrap();
+    let credential = session(&mut http);
+    let file = &mut fixture()["saved_dataset_metadata"].clone();
+    file["version"] = 3.into();
+    file["head"]["version"] = 4.into();
+    let page = json!({"dataset":file, "rows":[{"amount":"42"}], "next_cursor":7,
+        "preview":false,"preview_limited":false,"restricted":false});
+    let pinned = http
+        .mock(
+            "GET",
+            "/api/research/datasets/opaque-dataset-id/preview?version=3",
+        )
+        .with_body(page.to_string())
+        .create();
+    let output = command(&http.url(), &http.url(), &temp)
+        .args(["dataset", "preview", "opaque-dataset-id", "--version", "3"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--version 3 --cursor 7"));
+    assert_eq!(success(output), page);
+    credential.assert();
+    pinned.assert();
 }
