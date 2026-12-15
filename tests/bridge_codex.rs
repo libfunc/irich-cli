@@ -92,6 +92,19 @@ mod codex {
     const COMMAND: &str = "AAAAAAAAAAAAAAAAAAAAAQ";
     const TURN: &str = "AAAAAAAAAAAAAAAAAAAAAg";
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum ReplyMode {
+        Normal,
+        LostStart,
+        AutoStart,
+        ReceiptLimit,
+    }
+
+    fn limited_reply() -> String {
+        // NUL takes six bytes in a JSON string. The final two bytes are one UTF-8 scalar.
+        "\0".repeat(256 * 1024 - 2) + "é"
+    }
+
     struct App {
         root: tempfile::TempDir,
         socket: PathBuf,
@@ -102,7 +115,7 @@ mod codex {
     }
 
     impl App {
-        fn spawn(lose_start: bool, auto_start: bool) -> Self {
+        fn spawn(mode: ReplyMode) -> Self {
             let root = tempfile::Builder::new()
                 .prefix("ic-")
                 .permissions(fs::Permissions::from_mode(0o700))
@@ -122,9 +135,7 @@ mod codex {
                     while !stop.load(Ordering::Relaxed) {
                         if let Ok((stream, _)) = listener.accept() {
                             let (calls, home, stop) = (calls.clone(), home.clone(), stop.clone());
-                            thread::spawn(move || {
-                                serve(stream, &home, &calls, &stop, lose_start, auto_start)
-                            });
+                            thread::spawn(move || serve(stream, &home, &calls, &stop, mode));
                         } else {
                             thread::sleep(Duration::from_millis(10));
                         }
@@ -159,8 +170,7 @@ mod codex {
         home: &Path,
         calls: &Mutex<Vec<Value>>,
         stop: &AtomicBool,
-        lose_start: bool,
-        auto_start: bool,
+        mode: ReplyMode,
     ) {
         stream.set_nonblocking(false).unwrap();
         stream
@@ -210,7 +220,7 @@ mod codex {
                 }
                 "thread/queue/start" => {
                     assert_eq!(request["params"]["queuedSubmissionId"], "queued");
-                    if lose_start {
+                    if mode == ReplyMode::LostStart {
                         return;
                     }
                     let notifications = [
@@ -227,10 +237,6 @@ mod codex {
                             json!({"threadId":"discard","turnId":REMOTE,"itemId":"bad","delta":"other thread"}),
                         ),
                         event(
-                            "item/agentMessage/delta",
-                            json!({"threadId":REQUESTED,"turnId":REMOTE,"itemId":"answer","delta":"early "}),
-                        ),
-                        event(
                             "item/completed",
                             json!({"threadId":REQUESTED,"turnId":REMOTE,"item":{"id":"input","type":"userMessage","clientId":COMMAND,"content":[{"type":"text","text":"private input"}]}}),
                         ),
@@ -238,22 +244,55 @@ mod codex {
                     for notification in notifications {
                         ws.send(Message::text(notification.to_string())).unwrap();
                     }
+                    if mode != ReplyMode::ReceiptLimit {
+                        let chunk = event(
+                            "item/agentMessage/delta",
+                            json!({
+                                "threadId":REQUESTED,"turnId":REMOTE,"itemId":"answer","delta":"early "
+                            }),
+                        );
+                        ws.send(Message::text(chunk.to_string())).unwrap();
+                    } else {
+                        let reply = limited_reply();
+                        for delta in [&reply[..128 * 1024], &reply[128 * 1024..]] {
+                            let chunk = event(
+                                "item/agentMessage/delta",
+                                json!({
+                                    "threadId":REQUESTED,"turnId":REMOTE,"itemId":"large","delta":delta
+                                }),
+                            );
+                            ws.send(Message::text(chunk.to_string())).unwrap();
+                        }
+                        let completed = event(
+                            "item/completed",
+                            json!({
+                                "threadId":REQUESTED,"turnId":REMOTE,
+                                "item":{"id":"large","type":"agentMessage","text":reply}
+                            }),
+                        );
+                        ws.send(Message::text(completed.to_string())).unwrap();
+                    }
                     json!({"turn":{"id":REMOTE,"status":"inProgress"}})
                 }
                 _ => panic!("Unexpected RPC {method}"),
             };
-            let reply = if auto_start && method == "thread/queue/start" {
+            let reply = if mode == ReplyMode::AutoStart && method == "thread/queue/start" {
                 json!({"id":request["id"],"error":{"code":-32600,"message":"fixture TUI already began queued message"}})
             } else {
                 json!({"id":request["id"],"result":to_send})
             };
             ws.send(Message::text(reply.to_string())).unwrap();
             if method == "thread/queue/start" {
-                for notification in [
-                    event(
+                if mode != ReplyMode::ReceiptLimit {
+                    let chunk = event(
                         "item/agentMessage/delta",
-                        json!({"threadId":REQUESTED,"turnId":REMOTE,"itemId":"answer","delta":"reply"}),
-                    ),
+                        json!({
+                            "threadId":REQUESTED,"turnId":REMOTE,"itemId":"answer","delta":"reply"
+                        }),
+                    );
+                    ws.send(Message::text(chunk.to_string())).unwrap();
+                }
+                for notification in [
                     event(
                         "item/reasoning/textDelta",
                         json!({"threadId":REQUESTED,"turnId":REMOTE,"delta":"private chain"}),
@@ -395,18 +434,23 @@ mod codex {
 
     #[test]
     fn exact_attachment_filters_early_events_and_leaves_external_server_alive() {
-        assert_exact_attachment(false);
+        assert_exact_attachment(ReplyMode::Normal);
     }
 
     #[test]
     fn tui_can_win_start_without_duplicating_the_remote_turn() {
-        assert_exact_attachment(true);
+        assert_exact_attachment(ReplyMode::AutoStart);
     }
 
-    fn assert_exact_attachment(auto_start: bool) {
+    #[test]
+    fn delivers_the_exact_receipt_limit_with_early_deltas_and_final_text() {
+        assert_exact_attachment(ReplyMode::ReceiptLimit);
+    }
+
+    fn assert_exact_attachment(mode: ReplyMode) {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let external = App::spawn(false, auto_start);
+        let external = App::spawn(mode);
         add(config.path(), workspace.path(), &external.home);
         let offer = success(share(config.path(), &external.socket, REQUESTED));
         assert!(offer.get("thread_id").is_none() && offer.get("socket").is_none());
@@ -478,7 +522,13 @@ mod codex {
             .map(|event| event["event"]["harness_turn_id"].as_str().unwrap())
             .collect();
         assert_eq!(forwarded_turns, [REMOTE]);
-        assert_eq!(events.last().unwrap()["event"]["text"], "early reply");
+        let text = events.last().unwrap()["event"]["text"].as_str().unwrap();
+        if mode == ReplyMode::ReceiptLimit {
+            assert_eq!(text.len(), 256 * 1024);
+            assert!(text == limited_reply());
+        } else {
+            assert_eq!(text, "early reply");
+        }
         assert_eq!(
             request(
                 &attached,
@@ -526,7 +576,7 @@ mod codex {
     fn lost_start_receipt_stays_unknown_without_replay() {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let external = App::spawn(true, false);
+        let external = App::spawn(ReplyMode::LostStart);
         add(config.path(), workspace.path(), &external.home);
         let offer = success(share(config.path(), &external.socket, REQUESTED));
         let attached = success(
@@ -578,7 +628,7 @@ mod codex {
     fn selection_rejects_wrong_profile_and_replaced_socket() {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let app = App::spawn(false, false);
+        let app = App::spawn(ReplyMode::Normal);
         let bad_home = app.root.path().join("other");
         fs::create_dir(&bad_home).unwrap();
         add(config.path(), workspace.path(), &bad_home);

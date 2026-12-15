@@ -10,7 +10,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc::TryRecvError,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -78,6 +78,9 @@ pub enum SessionEvent {
         id: String,
     },
     ReconnectRequired,
+    StopFailed {
+        reason: String,
+    },
     Stopped,
     Disconnected,
 }
@@ -122,8 +125,10 @@ pub struct SessionHost {
 
 impl SessionHost {
     pub fn recover(record: SessionRecord) -> Result<Self> {
-        if !matches!(record.stage, Stage::Ready | Stage::ReconnectRequired)
-            || record.version != VERSION
+        if !matches!(
+            record.stage,
+            Stage::Ready | Stage::Stopping | Stage::ReconnectRequired
+        ) || record.version != VERSION
         {
             return Err(reconnect());
         }
@@ -201,15 +206,22 @@ impl StateDir {
         Ok(offer)
     }
 
-    pub fn start(&self, agent: AgentConfig, binding: Binding) -> Result<SessionHost> {
+    pub fn start(&self, agent: AgentConfig, binding: Binding) -> Result<SessionRecord> {
         self.launch(agent, binding, None)
     }
 
-    pub fn consume_offer(&self, offer_id: &str, binding: Option<Binding>) -> Result<SessionHost> {
+    pub fn consume_offer(&self, offer_id: &str, binding: Option<Binding>) -> Result<SessionRecord> {
         require_id(offer_id)?;
         let folder = self.root.join("offers");
         journal::private_dir(&folder)?;
         let _lock = journal::lock(&folder.join("consume.lock"))?;
+        if let Some(binding) = &binding {
+            let existing = self.record_path(&binding.session_id)?;
+            if existing.exists() {
+                let record = self.record(&binding.session_id)?;
+                return existing_launch(record, binding, Some(offer_id));
+            }
+        }
         let path = folder.join(format!("{offer_id}.json"));
         let offer: Offer = journal::read_optional(&path)?.ok_or_else(offer_unavailable)?;
         if offer.id != offer_id || offer.context != self.context || offer.expires_at <= unix_now()?
@@ -224,17 +236,17 @@ impl StateDir {
             Some(binding) => binding,
             None => local_binding(&agent)?,
         };
-        let host = self.launch(agent, binding, Some(offer.source))?;
+        let record = self.launch(agent, binding, Some((offer.id, offer.source)))?;
         fs::remove_file(path).map_err(|_| Error::local("Could not retire the local offer."))?;
-        Ok(host)
+        Ok(record)
     }
 
     fn launch(
         &self,
         agent: AgentConfig,
         binding: Binding,
-        attachment: Option<adapters::AttachSpec>,
-    ) -> Result<SessionHost> {
+        offer: Option<(String, adapters::AttachSpec)>,
+    ) -> Result<SessionRecord> {
         if binding.agent_id != agent.id || !self.agent_is_current(&agent) {
             return Err(Error::new(
                 6,
@@ -246,12 +258,14 @@ impl StateDir {
         let dir = path.parent().expect("session record has a directory");
         let _lock = journal::lock(&dir.join("launch.lock"))?;
         if path.exists() {
-            return Err(Error::new(
-                6,
-                "session_exists",
-                "The local session already has a record.",
-            ));
+            let record = self.record(&binding.session_id)?;
+            let offer_id = offer.as_ref().map(|(id, _)| id.as_str());
+            return existing_launch(record, &binding, offer_id);
         }
+        let (offer_id, attachment) = match offer {
+            Some((id, attachment)) => (Some(id), Some(attachment)),
+            None => (None, None),
+        };
         let record = SessionRecord {
             version: VERSION,
             context: self.context.clone(),
@@ -263,6 +277,7 @@ impl StateDir {
             },
             agent,
             attachment,
+            offer_id,
             stage: Stage::Starting,
             control: None,
             authorization: Some(journal::random_token::<32>()?),
@@ -323,31 +338,11 @@ impl StateDir {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Error::local("Could not start the local session worker."))?;
-        let deadline = Instant::now() + PROCESS_TIMEOUT;
-        loop {
-            let record = SessionRecord::load(&path)?;
-            match record.stage {
-                Stage::Ready => {
-                    if let Ok(host) = SessionHost::recover(record) {
-                        return Ok(host);
-                    }
-                }
-                Stage::ReconnectRequired => {
-                    return Err(Error::new(
-                        6,
-                        "reconnect_required",
-                        record
-                            .reason
-                            .unwrap_or_else(|| "The local session requires verification.".into()),
-                    ));
-                }
-                _ => {}
-            }
-            if Instant::now() >= deadline || child.try_wait().ok().flatten().is_some() {
-                return Err(reconnect());
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
+        let result = wait_for_launch(&path, &mut child, Instant::now() + PROCESS_TIMEOUT);
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        result
     }
 
     pub fn record(&self, id: &str) -> Result<SessionRecord> {
@@ -399,6 +394,74 @@ impl StateDir {
         let directory = folder.join(id);
         journal::private_dir(&directory)?;
         Ok(directory.join("record.json"))
+    }
+}
+
+fn existing_launch(
+    record: SessionRecord,
+    binding: &Binding,
+    offer_id: Option<&str>,
+) -> Result<SessionRecord> {
+    let owner = if offer_id.is_some() {
+        Ownership::External
+    } else {
+        Ownership::Managed
+    };
+    if &record.binding != binding || record.offer_id.as_deref() != offer_id || record.owner != owner
+    {
+        return Err(Error::new(
+            6,
+            "session_exists",
+            "That session ID already has a different local binding.",
+        ));
+    }
+    Ok(record)
+}
+
+fn wait_for_launch(path: &Path, child: &mut Child, deadline: Instant) -> Result<SessionRecord> {
+    loop {
+        let record = SessionRecord::load(path)?;
+        match record.stage {
+            Stage::Ready => {
+                if SessionHost::recover(record.clone()).is_ok() {
+                    return Ok(record);
+                }
+            }
+            Stage::ReconnectRequired => {
+                return Err(Error::new(
+                    6,
+                    "reconnect_required",
+                    record
+                        .reason
+                        .unwrap_or_else(|| "The local session requires verification.".into()),
+                ));
+            }
+            _ => {}
+        }
+
+        if child.try_wait().map_err(|_| reconnect())?.is_some() {
+            // Read again after reaping so a final worker update wins over the older snapshot.
+            let mut final_record = SessionRecord::load(path)?;
+            if final_record.stage == Stage::Starting {
+                final_record.stage = Stage::ReconnectRequired;
+                final_record.authorization = None;
+                final_record.reason = Some("The local worker exited during startup.".into());
+                final_record.save(path)?;
+            }
+            return Err(Error::new(
+                6,
+                "reconnect_required",
+                final_record
+                    .reason
+                    .unwrap_or_else(|| "The local worker exited during startup.".into()),
+            ));
+        }
+        if Instant::now() >= deadline {
+            // The waiting budget is independent of the worker's lifetime. The caller
+            // can poll this exact record while the existing worker finishes startup.
+            return Ok(record);
+        }
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -493,7 +556,10 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
                 }
                 Err(_) => return Err(reconnect()),
             }
-            if active.closing && active.adapter_ended {
+            if active.closing
+                && active.adapter_ended
+                && matches!(record.stage, Stage::Stopped | Stage::Disconnected)
+            {
                 record.authorization = None;
                 record.control = None;
                 return record.save(path);
@@ -666,10 +732,18 @@ impl Worker {
                 if self.closing {
                     return Err(reconnect());
                 }
-                self.live
-                    .commands
-                    .try_send(AdapterCommand::Stop)
-                    .map_err(|_| reconnect())?;
+                let mut next = record.clone();
+                next.stage = Stage::Stopping;
+                next.reason = None;
+                next.save(path)?;
+                if self.live.commands.try_send(AdapterCommand::Stop).is_err() {
+                    next.stage = Stage::ReconnectRequired;
+                    next.reason = Some("The controller could not send Stop to the adapter.".into());
+                    next.save(path)?;
+                    *record = next;
+                    return Err(reconnect());
+                }
+                *record = next;
                 self.closing = true;
                 Ok(SessionEvent::Accepted { id })
             }
@@ -800,6 +874,9 @@ impl Worker {
                 }
                 Ok(AdapterEvent::OutcomeUnknown) => self.unknown(record, path)?,
                 Ok(AdapterEvent::ReconnectRequired { reason }) => {
+                    if record.stage == Stage::Stopping {
+                        continue;
+                    }
                     if reason.is_some() {
                         record.reason = reason;
                     }
@@ -810,18 +887,30 @@ impl Worker {
                         self.push(record, SessionEvent::ReconnectRequired);
                     }
                 }
+                Ok(AdapterEvent::StopFailed { reason }) => {
+                    record.stage = Stage::ReconnectRequired;
+                    record.reason = Some(reason.clone());
+                    record.save(path)?;
+                    self.closing = false;
+                    self.push(record, SessionEvent::StopFailed { reason });
+                }
                 Ok(AdapterEvent::Stopped) => {
                     self.unknown(record, path)?;
                     record.stage = Stage::Stopped;
+                    record.reason = None;
                     record.save(path)?;
                     self.push(record, SessionEvent::Stopped);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    if record.stage == Stage::Ready {
+                    if matches!(record.stage, Stage::Ready | Stage::Stopping) {
                         self.unknown(record, path)?;
                         record.stage = Stage::ReconnectRequired;
+                        record
+                            .reason
+                            .get_or_insert_with(|| "The local adapter channel has closed.".into());
                         record.save(path)?;
+                        self.closing = false;
                         self.push(record, SessionEvent::ReconnectRequired);
                     }
                     self.adapter_ended = true;
@@ -936,5 +1025,156 @@ mod tests {
         let received = read_frame::<String>(&mut timed(reader).unwrap());
         send.join().unwrap();
         assert_eq!(received.unwrap(), "control frame");
+    }
+    fn starting_session() -> (tempfile::TempDir, StateDir, SessionRecord) {
+        use super::super::config::{Harness, ProfileMode};
+        let runtime = adapters::runtime_dir().unwrap();
+        let base = runtime.path().join("bridge");
+        journal::private_dir(&base).unwrap();
+        let root = base.join("fixture");
+        journal::private_dir(&root).unwrap();
+        let state = StateDir {
+            root,
+            context: JournalContext {
+                origin: "https://i.rich".into(),
+                profile: "fixture".into(),
+            },
+        };
+        let agent = AgentConfig {
+            id: journal::random_id().unwrap(),
+            alias: "fixture".into(),
+            name: "Fixture".into(),
+            workspace: runtime.path().to_owned(),
+            workspace_alias: "Workspace".into(),
+            mode: ProfileMode::Custom,
+            harness: Harness::Codex,
+            binary: PathBuf::from("/bin/sleep"),
+            codex_home: None,
+            revision: 1,
+        };
+        journal::save(&state.root.join("agents.json"), &vec![&agent]).unwrap();
+        let record = SessionRecord {
+            version: VERSION,
+            context: state.context.clone(),
+            binding: local_binding(&agent).unwrap(),
+            owner: Ownership::Managed,
+            agent,
+            attachment: None,
+            offer_id: None,
+            stage: Stage::Starting,
+            control: None,
+            authorization: Some(journal::random_token::<32>().unwrap()),
+            source: None,
+            terminal: None,
+            last_confirmed_position: 0,
+            pending: None,
+            pending_approval: None,
+            completed_command_ids: Vec::new(),
+            reason: None,
+        };
+        (runtime, state, record)
+    }
+
+    #[test]
+    fn timed_out_launch_returns_the_existing_binding_and_does_not_spawn_again() {
+        let (_runtime, state, mut record) = starting_session();
+        let binding = &record.binding;
+        let path = state.record_path(&binding.session_id).unwrap();
+        record.save(&path).unwrap();
+        let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        let observed = wait_for_launch(&path, &mut child, Instant::now());
+        let was_live = child.try_wait().unwrap().is_none();
+        if was_live {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+
+        let started = observed.unwrap();
+        assert!(was_live);
+        assert_eq!(started.stage, Stage::Starting);
+        assert_eq!(&started.binding, binding);
+        let same = state.start(record.agent.clone(), binding.clone()).unwrap();
+        assert_eq!(same.stage, Stage::Starting);
+        assert_eq!(same.binding, *binding);
+
+        record.owner = Ownership::External;
+        let issued_offer = journal::random_id().unwrap();
+        record.offer_id = Some(issued_offer.clone());
+        record.save(&path).unwrap();
+        // The offer file has already been retired. Only its original binding can recover it.
+        let same = state
+            .consume_offer(&issued_offer, Some(binding.clone()))
+            .unwrap();
+        assert_eq!(same.binding, *binding);
+        let another_offer = journal::random_id().unwrap();
+        assert!(
+            state
+                .consume_offer(&another_offer, Some(binding.clone()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_stop_preserves_control_and_allows_a_second_stop() {
+        let (_runtime, state, mut record) = starting_session();
+        let path = state.record_path(&record.binding.session_id).unwrap();
+        let socket = path.with_file_name("control.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let control = ControlIdentity {
+            socket: SocketIdentity::read(&socket).unwrap(),
+            process: ProcessIdentity::read(std::process::id()).unwrap(),
+            instance: journal::random_id().unwrap(),
+        };
+        record.control = Some(control.clone());
+        record.stage = Stage::Ready;
+        let (commands, receive_commands) = std::sync::mpsc::sync_channel(1);
+        let (send_events, events) = std::sync::mpsc::sync_channel(1);
+        let mut worker = Worker {
+            live: LiveSession {
+                source: Source {
+                    thread_id: "fixture-thread".into(),
+                    socket: control.socket,
+                    process: control.process,
+                    profile: None,
+                },
+                terminal: None,
+                commands,
+                events,
+            },
+            events: VecDeque::new(),
+            closing: false,
+            adapter_ended: false,
+        };
+
+        let stop = || SessionCommand::Stop {
+            id: journal::random_id().unwrap(),
+        };
+        worker.dispatch(stop(), &mut record, &path).unwrap();
+        assert!(matches!(
+            receive_commands.try_recv().unwrap(),
+            AdapterCommand::Stop
+        ));
+        assert_eq!(record.stage, Stage::Stopping);
+
+        send_events
+            .send(AdapterEvent::StopFailed {
+                reason: "fixture Screen exit failure".into(),
+            })
+            .unwrap();
+        worker.drain(&mut record, &path).unwrap();
+        assert!(!worker.closing);
+        let persisted = SessionRecord::load(&path).unwrap();
+        assert_eq!(persisted.stage, Stage::ReconnectRequired);
+        assert_eq!(persisted.authorization, record.authorization);
+        assert_eq!(persisted.control.unwrap().instance, control.instance);
+
+        worker.dispatch(stop(), &mut record, &path).unwrap();
+        assert!(matches!(
+            receive_commands.try_recv().unwrap(),
+            AdapterCommand::Stop
+        ));
+        send_events.send(AdapterEvent::Stopped).unwrap();
+        worker.drain(&mut record, &path).unwrap();
+        assert_eq!(record.stage, Stage::Stopped);
     }
 }

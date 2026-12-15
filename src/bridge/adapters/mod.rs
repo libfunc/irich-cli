@@ -89,6 +89,9 @@ pub enum AdapterEvent {
         reason: Option<String>,
     },
     Stopped,
+    StopFailed {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -52,7 +52,9 @@ enum Action {
     Status,
     /// Enter or re-enter a detached local terminal.
     Attach { session_id: String },
-    /// Start a new local conversation and its detached terminal.
+    /// Start a new local conversation and return its session ID.
+    ///
+    /// If the worker is still starting, use bridge status to follow the same session.
     Start {
         #[arg(long)]
         agent: String,
@@ -130,10 +132,10 @@ impl BridgeCommand {
                 let agent = state.agent(agent)?;
                 let binding = session::local_binding(&agent)?;
                 let session = state.start(agent, binding)?;
-                session_summary(&state, &session.record)
+                session_summary(&state, &session)
             }
             Action::Connect { offer_id } => {
-                session_summary(&state, &state.consume_offer(offer_id, None)?.record)
+                session_summary(&state, &state.consume_offer(offer_id, None)?)
             }
             Action::Stop { session_id } => lifecycle(&state, session_id, false)?,
             Action::Disconnect { session_id } => lifecycle(&state, session_id, true)?,
@@ -242,6 +244,17 @@ fn lifecycle(state: &StateDir, session_id: &str, disconnect: bool) -> Result<Val
         let record = state.record(session_id)?;
         if record.stage == stage {
             return Ok(session_summary(state, &record));
+        }
+        if !disconnect && record.stage == Stage::ReconnectRequired {
+            let detail = record
+                .reason
+                .as_deref()
+                .unwrap_or("Owned process exit could not be verified.");
+            return Err(Error::new(
+                6,
+                "stop_incomplete",
+                format!("{detail} Retry bridge stop {session_id}."),
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     }

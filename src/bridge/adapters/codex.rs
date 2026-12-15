@@ -4,7 +4,7 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, SyncSender, TryRecvError},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +25,10 @@ use crate::{
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const RECEIPT_LIMIT: usize = 256 * 1024;
+// A 256 KiB UTF-8 answer can take more than 1 MiB after JSON escaping.
+const APP_SERVER_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
+// Before the start receipt we can hold the deltas and the final copy together.
+const EARLY_EVENTS_LIMIT: usize = 3 * RECEIPT_LIMIT;
 const WORKSPACE_PROFILE: &str = "irich_workspace";
 
 pub(super) struct Codex;
@@ -580,8 +584,8 @@ impl Rpc {
             .set_write_timeout(Some(CALL_TIMEOUT))
             .map_err(|_| unavailable())?;
         let settings = WebSocketConfig::default()
-            .max_message_size(Some(1024 * 1024))
-            .max_frame_size(Some(1024 * 1024));
+            .max_message_size(Some(APP_SERVER_MESSAGE_LIMIT))
+            .max_frame_size(Some(APP_SERVER_MESSAGE_LIMIT));
         let (socket, _) = client_with_config("ws://localhost/", stream, Some(settings))
             .map_err(|_| unavailable())?;
         socket
@@ -772,9 +776,10 @@ struct OwnedProcesses {
 }
 
 impl OwnedProcesses {
-    fn stop(mut self) -> Result<()> {
-        self.terminal.stop_owned(&mut self.tui)?;
-        stop_child(&mut self.app)
+    fn stop(&mut self) -> Result<()> {
+        let terminal = self.terminal.stop_owned(&mut self.tui);
+        let app = stop_child(&mut self.app);
+        terminal.and(app)
     }
 }
 
@@ -793,6 +798,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
     let terminal = owned.as_ref().map(|processes| processes.terminal.clone());
     thread::spawn(move || {
         let mut active = None;
+        let mut stop_requested = false;
         loop {
             match incoming.try_recv() {
                 Ok(AdapterCommand::Send { command_id, text }) if active.is_none() => {
@@ -850,17 +856,10 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                     }
                 }
                 Ok(AdapterCommand::Stop) => {
-                    if let Some(processes) = owned.take() {
-                        let event = if processes.stop().is_ok() {
-                            AdapterEvent::Stopped
-                        } else {
-                            AdapterEvent::ReconnectRequired { reason: None }
-                        };
-                        let _ = outgoing.send(event);
-                    }
+                    stop_requested = true;
                     break;
                 }
-                Ok(AdapterCommand::Disconnect) | Err(TryRecvError::Disconnected) => break,
+                Ok(AdapterCommand::Disconnect) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => {}
             }
             match rpc.message() {
@@ -896,19 +895,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
             }
         }
         if let Some(processes) = owned {
-            // Keep the actual child handles available for explicit Stop after a channel failure.
-            let _ = outgoing.send(AdapterEvent::ReconnectRequired { reason: None });
-            while let Ok(command) = incoming.recv() {
-                if matches!(command, AdapterCommand::Stop) {
-                    let event = if processes.stop().is_ok() {
-                        AdapterEvent::Stopped
-                    } else {
-                        AdapterEvent::ReconnectRequired { reason: None }
-                    };
-                    let _ = outgoing.send(event);
-                    break;
-                }
-            }
+            wait_for_stop(processes, stop_requested, incoming, &outgoing);
         }
     });
     LiveSession {
@@ -916,6 +903,43 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
         terminal,
         commands,
         events,
+    }
+}
+
+fn wait_for_stop(
+    mut processes: OwnedProcesses,
+    mut stop_requested: bool,
+    incoming: Receiver<AdapterCommand>,
+    outgoing: &SyncSender<AdapterEvent>,
+) {
+    if !stop_requested {
+        let _ = outgoing.send(AdapterEvent::ReconnectRequired { reason: None });
+    }
+    loop {
+        if !stop_requested {
+            match incoming.recv() {
+                Ok(AdapterCommand::Stop) => {}
+                Ok(AdapterCommand::Disconnect) | Err(_) => return,
+                Ok(_) => continue,
+            }
+        }
+        match processes.stop() {
+            Ok(()) => {
+                let _ = outgoing.send(AdapterEvent::Stopped);
+                return;
+            }
+            Err(error) => {
+                if outgoing
+                    .send(AdapterEvent::StopFailed {
+                        reason: error.message().to_owned(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                stop_requested = false;
+            }
+        }
     }
 }
 
@@ -1021,7 +1045,7 @@ impl EarlyEvents {
     fn observe(&mut self, thread: &str, message: Value) {
         if let Some(event) = TurnEvent::read(thread, &message) {
             self.bytes += event.bytes();
-            if self.events.len() >= 128 || self.bytes > RECEIPT_LIMIT {
+            if self.events.len() >= 128 || self.bytes > EARLY_EVENTS_LIMIT {
                 self.overflow = true;
             } else if !self.overflow {
                 self.events.push(event);
@@ -1190,25 +1214,39 @@ impl Turn {
     }
 
     fn append(&mut self, id: String, text: String, final_text: bool) {
+        if self.contaminated {
+            return;
+        }
+        let existing = self.assistant.iter().position(|item| item.id == id);
+        if !final_text && existing.is_some_and(|index| self.assistant[index].complete) {
+            return;
+        }
+
         let current = self
             .assistant
             .iter()
             .map(|item| item.text.len())
             .sum::<usize>();
-        if self.contaminated
-            || self.assistant.len() >= 128
+        let replaced = existing
+            .filter(|_| final_text)
+            .map_or(0, |index| self.assistant[index].text.len());
+        let count = self.assistant.len() + usize::from(existing.is_none());
+        let separators = 2 * count.saturating_sub(1);
+        if count > 128
             || id.len() > 128
-            || current + text.len() + 256 > RECEIPT_LIMIT
+            || current - replaced + text.len() + separators > RECEIPT_LIMIT
         {
             self.contaminated = true;
             self.assistant.clear();
             return;
         }
-        if let Some(item) = self.assistant.iter_mut().find(|item| item.id == id) {
+
+        if let Some(index) = existing {
+            let item = &mut self.assistant[index];
             if final_text {
                 item.text = text;
                 item.complete = true;
-            } else if !item.complete {
+            } else {
                 item.text.push_str(&text);
             }
         } else {
@@ -1226,5 +1264,86 @@ fn forward(thread: &str, turn: &mut Turn, message: Value, outgoing: &SyncSender<
         && let Some(event) = turn.apply(event)
     {
         let _ = outgoing.send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixListener,
+        },
+    };
+
+    struct Cleanup(Vec<ProcessIdentity>);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for child in &self.0 {
+                // These PIDs were spawned by this fixture and their start times are pinned.
+                if child.is_live() {
+                    unsafe { libc::kill(child.pid as i32, libc::SIGKILL) };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_stop_stops_the_app_and_keeps_the_terminal_handle_for_retry() {
+        let runtime = temp_dir().unwrap();
+        let path = runtime.path();
+        let screen = path.join("fixture-screen");
+        let blocked = path.join("blocked");
+        fs::write(&blocked, "").unwrap();
+        fs::write(
+            &screen,
+            "#!/bin/sh\n[ ! -f \"$SCREENDIR/blocked\" ] || exit 1\nkill -TERM \"${2%%.*}\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&screen, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let app = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        let app_process = ProcessIdentity::read(app.id()).unwrap();
+        let mut cleanup = Cleanup(vec![app_process.clone()]);
+        let tui = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        let terminal_process = ProcessIdentity::read(tui.id()).unwrap();
+        cleanup.0.push(terminal_process.clone());
+        let endpoint = path.join(format!("{}.irich", tui.id()));
+        let _listener = UnixListener::bind(&endpoint).unwrap();
+        let metadata = fs::symlink_metadata(endpoint).unwrap();
+        let terminal = serde_json::from_value(json!({
+            "binary": screen, "socket_dir": path, "name": "irich", "process": terminal_process,
+            "device": metadata.dev(), "inode": metadata.ino(),
+        }))
+        .unwrap();
+
+        let (commands, incoming) = mpsc::sync_channel(1);
+        let (outgoing, events) = mpsc::sync_channel(1);
+        let adapter = thread::spawn(move || {
+            wait_for_stop(
+                OwnedProcesses { app, terminal, tui },
+                true,
+                incoming,
+                &outgoing,
+            );
+        });
+        assert!(matches!(
+            events.recv_timeout(CALL_TIMEOUT).unwrap(),
+            AdapterEvent::StopFailed { .. }
+        ));
+        assert!(!app_process.is_live());
+        assert!(terminal_process.is_live());
+
+        fs::remove_file(blocked).unwrap();
+        commands.send(AdapterCommand::Stop).unwrap();
+        assert!(matches!(
+            events.recv_timeout(CALL_TIMEOUT).unwrap(),
+            AdapterEvent::Stopped
+        ));
+        adapter.join().unwrap();
+        assert!(!terminal_process.is_live());
     }
 }

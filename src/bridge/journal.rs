@@ -45,6 +45,7 @@ pub enum Ownership {
 pub enum Stage {
     Starting,
     Ready,
+    Stopping,
     Stopped,
     Disconnected,
     ReconnectRequired,
@@ -88,6 +89,8 @@ pub struct SessionRecord {
     pub owner: Ownership,
     pub agent: AgentConfig,
     pub attachment: Option<AttachSpec>,
+    #[serde(default)]
+    pub offer_id: Option<String>,
     pub stage: Stage,
     pub control: Option<ControlIdentity>,
     pub authorization: Option<String>,
