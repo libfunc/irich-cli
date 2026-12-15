@@ -7,6 +7,11 @@
       "type": "boolean",
       "default": false
     },
+    "confirm_publication": {
+      "description": "Human confirmation of the current shared audience.",
+      "type": "boolean",
+      "default": false
+    },
     "confirm_schema": {
       "type": "boolean",
       "default": false

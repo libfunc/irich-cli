@@ -4,6 +4,11 @@
   "description": "Commit echoes the CSV null rule from inspection. Standard CSV defaults to\nan empty marker. The i.rich dialect also uses an empty echo.",
   "type": "object",
   "properties": {
+    "confirm_publication": {
+      "description": "Human confirmation of the current shared audience.",
+      "type": "boolean",
+      "default": false
+    },
     "confirm_schema": {
       "type": "boolean",
       "default": false

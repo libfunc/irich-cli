@@ -81,6 +81,30 @@
     "mode": "create",
     "provenance": {"source": "Synthetic fixture", "methodology": "One generated row."}
   },
+  "append_shared": {
+    "upload": "AAAAAAAAAAAAAAAAAAAAAw",
+    "operation_id": "AAAAAAAAAAAAAAAAAAAABg",
+    "target": {"kind": "dataset", "id": "opaque-dataset-id", "version": "latest"},
+    "expected_revision": 4,
+    "schema": {
+      "columns": [{"name": "amount", "value_type": "int64", "nullable": false, "sensitive": true}]
+    },
+    "title": "Synthetic data",
+    "mode": "append",
+    "confirm_publication": true
+  },
+  "restore_shared": {
+    "source": {"kind": "dataset", "id": "opaque-dataset-id", "version": {"version": 1}},
+    "expected_revision": 4,
+    "operation_id": "AAAAAAAAAAAAAAAAAAAABw",
+    "confirm_publication": true
+  },
+  "refresh_shared": {
+    "target": {"kind": "dataset", "id": "opaque-dataset-id", "version": "latest"},
+    "expected_revision": 4,
+    "operation_id": "AAAAAAAAAAAAAAAAAAAACA",
+    "confirm_publication": true
+  },
   "export_run": {"kind": "run", "id": "AAAAAAAAAAAAAAAAAAAAAg", "format": "csv"},
   "request_history": {
     "operation": "AAAAAAAAAAAAAAAAAAAABQ",
