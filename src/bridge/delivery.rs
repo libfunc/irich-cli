@@ -111,6 +111,7 @@ impl Deliveries {
                 SessionEvent::Started { id: request, .. }
                 | SessionEvent::Completed { id: request, .. }
                 | SessionEvent::Busy { id: request }
+                | SessionEvent::Rejected { id: request }
                 | SessionEvent::OutcomeUnknown { id: request } => request == id,
                 _ => false,
             })
@@ -154,7 +155,9 @@ impl SessionRecord {
         let mut next = self.clone();
         for event in self.deliveries.until(position) {
             let (id, outcome) = match event {
-                SessionEvent::Completed { id, .. } => (id, RecordedOutcome::Completed),
+                SessionEvent::Completed { id, .. } | SessionEvent::Rejected { id } => {
+                    (id, RecordedOutcome::Completed)
+                }
                 SessionEvent::Busy { id } => (id, RecordedOutcome::Busy),
                 _ => continue,
             };
@@ -544,6 +547,19 @@ pub(super) fn addressed(
     Ok(frame)
 }
 
+pub(super) fn rejected_turn(address: &Address, turn: &str) -> Result<Frame> {
+    addressed(
+        address,
+        Some(turn),
+        None,
+        "turn_result",
+        json!({
+            "outcome":"failed","text":"The selected local conversation could not accept the turn input.",
+            "steps":[],"results":[]
+        }),
+    )
+}
+
 fn project_steps(local_command: Option<LocalCommandStatus>) -> Vec<Value> {
     local_command
         .into_iter()
@@ -618,6 +634,16 @@ fn project(
             "The selected local conversation is busy.",
             None,
         ),
+        SessionEvent::Rejected { id } => {
+            let Some(saved) = commands.get(&command_key(&current.address.session_id, id)) else {
+                return Ok(None);
+            };
+            let Some(turn) = saved.turn_id.as_deref() else {
+                return Ok(None);
+            };
+            super::tools::clear_turn_intent(root, &saved.address.session_id, turn)?;
+            rejected_turn(&saved.address, turn).map(Some)
+        }
         SessionEvent::OutcomeUnknown { id } => {
             turn_result(id, None, json!("outcome_unknown"), "", None)
         }
@@ -741,6 +767,49 @@ mod relay_tests {
             .unwrap()
             .unwrap();
         assert!(rejected.payload.get("preview").is_none());
+    }
+
+    #[test]
+    fn rejected_input_projects_failure_and_retires_only_its_upload_intent() {
+        let root = tempfile::tempdir().unwrap();
+        let examples: Value =
+            serde_json::from_str(include_str!("../../contracts/connected/examples.json")).unwrap();
+        let binding: RelayBinding =
+            serde_json::from_value(examples["bridge_welcome"]["payload"]["bindings"][0].clone())
+                .unwrap();
+        let command = journal::random_id().unwrap();
+        let turn = binding.turn_id.as_deref().unwrap();
+        let session = &binding.address.session_id;
+        let commands = BTreeMap::from([(
+            command_key(session, &command),
+            CommandAddress {
+                address: binding.address.clone(),
+                kind: "turn".to_owned(),
+                source_id: binding.source_id.clone(),
+                turn_id: Some(turn.to_owned()),
+                request_id: None,
+            },
+        )]);
+        let event = SessionEvent::Rejected { id: command };
+        super::super::tools::record_turn(root.path(), session, turn, true).unwrap();
+        let result = project(&commands, &binding, &event, root.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.kind, "turn_result");
+        assert_eq!(result.address.as_ref(), Some(&binding.address));
+        assert_eq!(result.turn_id.as_deref(), Some(turn));
+        assert_eq!(result.payload["outcome"], "failed");
+        assert_eq!(result.payload["steps"], json!([]));
+        assert_eq!(result.payload["results"], json!([]));
+        let intent = root.path().join("intent").join(session);
+        assert!(!intent.exists());
+        let next = journal::random_id().unwrap();
+        super::super::tools::record_turn(root.path(), session, &next, true).unwrap();
+        project(&commands, &binding, &event, root.path()).unwrap();
+        assert_eq!(
+            journal::read_optional::<Value>(&intent).unwrap().unwrap(),
+            json!({"turn":next,"upload":true})
+        );
     }
 
     #[test]

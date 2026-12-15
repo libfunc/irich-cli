@@ -197,6 +197,7 @@ pub enum AdapterEvent {
         local_command: Option<LocalCommandStatus>,
     },
     Busy,
+    Rejected,
     ApprovalRequested {
         turn_id: String,
         prompt: Prompt,

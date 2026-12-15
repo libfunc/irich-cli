@@ -85,6 +85,97 @@ fn channels_require_exact_native_registration_and_explicit_reply() {
 }
 
 #[test]
+fn claude_delivers_full_website_turn_with_context() {
+    let mut harness = Harness::new();
+    harness.allow_channel();
+    let session = harness.connect();
+    let question = "a\"\\\u{1}".repeat(8 * 1024);
+    let draft = "b\"\\\u{1}".repeat(8 * 1024);
+    let references = json!(vec![
+        json!({"kind":"wallet","address":"So11111111111111111111111111111111111111112"});
+        16
+    ]);
+    let context = json!({"references":references,"draft":{"kind":"board","text":draft}});
+    let text = format!("{question}\n\ni.rich references (data): {context}");
+    assert_eq!(question.len(), 32 * 1024);
+    assert_eq!(draft.len(), 32 * 1024);
+    assert_eq!(
+        send_turn(&session, support::REQUEST, support::TURN, &text)["event"]["type"],
+        "accepted"
+    );
+    finish_turn(&mut harness, &session, &text);
+}
+
+#[test]
+fn claude_local_rejection_allows_the_next_turn_on_the_same_channel() {
+    let mut harness = Harness::new();
+    harness.allow_channel();
+    let session = harness.connect();
+    // The private request fits exactly, but the MCP notification's envelope
+    // would exceed the same frame limit after JSON escaping.
+    let mut delivery = json!({
+        "authorization":"test-only-secret","type":"deliver","command_id":support::REQUEST,"text":""
+    });
+    let remaining = 2 * 1024 * 1024 - 1 - delivery.to_string().len();
+    let text = "\u{1}".repeat(remaining / 6) + &"x".repeat(remaining % 6);
+    assert!(text.len() < 1024 * 1024);
+    delivery["text"] = json!(text);
+    assert_eq!(harness.channel_request(delivery)["type"], "rejected");
+    let text = "x".repeat(1024 * 1024 + 1);
+    let rejected = send_turn(&session, support::REQUEST, support::TURN, &text);
+    assert_eq!(rejected["event"]["type"], "rejected");
+    assert_eq!(rejected["event"]["id"], support::REQUEST);
+    let deliveries = session.wait_for("rejected");
+    assert_eq!(deliveries.last().unwrap()["event"], rejected["event"]);
+    harness.silence();
+    acknowledge(&session, &deliveries);
+    assert!(session.record()["pending"].is_null());
+    assert_eq!(session.record()["stage"], "ready");
+    assert_eq!(
+        send_turn(&session, support::REQUEST, support::TURN, "retry")["event"]["type"],
+        "completed_receipt"
+    );
+    assert_eq!(
+        send_turn(
+            &session,
+            "AAAAAAAAAAAAAAAAAAAAAw",
+            "AAAAAAAAAAAAAAAAAAAABA",
+            "next question"
+        )["event"]["type"],
+        "accepted"
+    );
+    finish_turn(&mut harness, &session, "next question");
+    assert_eq!(harness.launch_count(), 1);
+}
+
+fn send_turn(session: &support::Session, id: &str, turn: &str, text: &str) -> Value {
+    session.request(json!({"type":"dispatch","command":{
+        "type":"send","id":id,"turn_id":turn,"text":text
+    }}))
+}
+
+fn finish_turn(harness: &mut Harness, session: &support::Session, text: &str) {
+    let message = harness.recv();
+    assert_eq!(message["method"], "notifications/claude/channel");
+    assert_eq!(message["params"]["content"].as_str(), Some(text));
+    harness.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        "name":"reply","arguments":{"reply_id":message["params"]["meta"]["reply_id"],"text":"fixture reply"}
+    }}));
+    assert_eq!(harness.recv()["result"]["isError"], false);
+    let deliveries = session.wait_for("completed");
+    assert_eq!(deliveries.last().unwrap()["event"]["status"], "completed");
+    acknowledge(session, &deliveries);
+}
+
+fn acknowledge(session: &support::Session, deliveries: &[Value]) {
+    let ack = &deliveries.last().unwrap()["position"];
+    assert_eq!(
+        session.request(json!({"type":"poll","ack":ack}))["events"],
+        json!([])
+    );
+}
+
+#[test]
 fn claude_offer_describes_configured_mcp_without_claiming_live_tools() {
     let harness = Harness::new();
     harness.allow_channel();

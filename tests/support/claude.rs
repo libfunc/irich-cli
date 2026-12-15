@@ -168,6 +168,17 @@ impl Harness {
         writeln!(&mut self.input, "{message}").unwrap();
     }
 
+    pub fn channel_request(&self, message: Value) -> Value {
+        let mut stream = UnixStream::connect(self.root.path().join("channel.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        writeln!(stream, "{message}").unwrap();
+        let mut response = String::new();
+        BufReader::new(stream).read_line(&mut response).unwrap();
+        serde_json::from_str(&response).unwrap()
+    }
+
     pub fn recv(&self) -> Value {
         self.output.recv_timeout(Duration::from_secs(5)).unwrap()
     }

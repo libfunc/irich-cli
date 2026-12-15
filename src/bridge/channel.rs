@@ -20,6 +20,7 @@ use super::{
     claude_workspace,
     config::ProfileMode,
     journal,
+    session::MAX_LOCAL_TURN,
     terminal::{ProcessIdentity, owner_uid},
     tools,
 };
@@ -98,6 +99,7 @@ pub enum Reply {
     Unavailable,
     Queued,
     Busy,
+    Rejected,
     Waiting,
     Started { reply_id: String },
     Completed { reply_id: String, text: String },
@@ -107,13 +109,19 @@ pub enum Reply {
 
 pub fn call(mut stream: UnixStream, cfg: &ChannelConfig, action: Action) -> Result<Reply> {
     configure(&stream)?;
-    write_frame(
-        &mut stream,
-        &Request {
-            authorization: cfg.authorization.clone(),
-            action,
-        },
-    )?;
+    let deliver = matches!(action, Action::Deliver { .. });
+    let request = Request {
+        authorization: cfg.authorization.clone(),
+        action,
+    };
+    let Some(bytes) = encode_frame(&request)? else {
+        return if deliver {
+            Ok(Reply::Rejected)
+        } else {
+            Err(unavailable())
+        };
+    };
+    write_encoded(&mut stream, &bytes)?;
     read_frame(&mut BufReader::new(stream))?.ok_or_else(unavailable)
 }
 
@@ -397,11 +405,19 @@ impl ChannelState {
                         Reply::Busy
                     } else if !journal::valid_id(&command_id)
                         || text.trim().is_empty()
-                        || text.len() > 32 * 1024
+                        || text.len() > MAX_LOCAL_TURN
                     {
-                        Reply::Unavailable
+                        Reply::Rejected
                     } else {
                         let reply_id = journal::random_id()?;
+                        let notification = json!({
+                            "jsonrpc":"2.0",
+                            "method":"notifications/claude/channel",
+                            "params":{"content":text, "meta":{"reply_id":reply_id}}
+                        });
+                        let Some(bytes) = encode_frame(&notification)? else {
+                            return write_frame(&mut stream, &Reply::Rejected);
+                        };
                         self.current = Some(RemoteRequest {
                             command_id,
                             reply_id: reply_id.clone(),
@@ -409,14 +425,7 @@ impl ChannelState {
                             accepted: false,
                             answer: None,
                         });
-                        write_frame(
-                            output,
-                            &json!({
-                                "jsonrpc":"2.0",
-                                "method":"notifications/claude/channel",
-                                "params":{"content":text, "meta":{"reply_id":reply_id}}
-                            }),
-                        )?;
+                        write_encoded(output, &bytes)?;
                         Reply::Queued
                     }
                 }
@@ -614,12 +623,18 @@ fn read_frame<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<Option<T>
 }
 
 fn write_frame(output: &mut impl Write, value: &impl Serialize) -> Result<()> {
+    let bytes = encode_frame(value)?.ok_or_else(unavailable)?;
+    write_encoded(output, &bytes)
+}
+
+fn encode_frame(value: &impl Serialize) -> Result<Option<Vec<u8>>> {
     let bytes = serde_json::to_vec(value).map_err(|_| unavailable())?;
-    if bytes.len() as u64 >= FRAME {
-        return Err(unavailable());
-    }
+    Ok(((bytes.len() as u64) < FRAME).then_some(bytes))
+}
+
+fn write_encoded(output: &mut impl Write, bytes: &[u8]) -> Result<()> {
     output
-        .write_all(&bytes)
+        .write_all(bytes)
         .and_then(|()| output.write_all(b"\n"))
         .and_then(|()| output.flush())
         .map_err(|_| unavailable())

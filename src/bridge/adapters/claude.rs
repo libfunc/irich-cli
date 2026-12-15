@@ -340,6 +340,9 @@ fn run(endpoint: Endpoint, mut owned: Option<OwnedTerminal>) -> LiveSession {
                         Ok(Reply::Busy) => {
                             let _ = outgoing.send(AdapterEvent::Busy);
                         }
+                        Ok(Reply::Rejected) => {
+                            let _ = outgoing.send(AdapterEvent::Rejected);
+                        }
                         _ => {
                             native_link.take();
                             let _ = outgoing.send(AdapterEvent::OutcomeUnknown);

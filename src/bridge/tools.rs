@@ -141,6 +141,18 @@ pub(super) fn record_turn(root: &Path, session: &str, turn: &str, upload: bool) 
     )
 }
 
+pub(super) fn clear_turn_intent(root: &Path, session: &str, turn: &str) -> Result<()> {
+    if !journal::valid_id(session) || !journal::valid_id(turn) {
+        return Err(unavailable());
+    }
+    let path = root.join("intent").join(session);
+    let intent: Option<TurnIntent> = journal::read_optional(&path)?;
+    if intent.is_some_and(|intent| intent.turn == turn) {
+        fs::remove_file(path).map_err(|_| unavailable())?;
+    }
+    Ok(())
+}
+
 struct Waiting {
     address: Address,
     turn: Option<String>,

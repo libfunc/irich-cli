@@ -18,10 +18,13 @@ use crate::{
     bridge::{
         adapters::{self, Capabilities},
         config::{AgentConfig, ProfileMode, StateDir},
-        delivery::{CommandAddress, Outgoing, RelayJournal, RelaySession, addressed, command_key},
+        delivery::{
+            CommandAddress, Outgoing, RelayJournal, RelaySession, addressed, command_key,
+            rejected_turn,
+        },
         journal::{self, Binding, SessionRecord, Stage},
         pair::DeviceIdentity,
-        session::{SessionCommand, SessionEvent},
+        session::{MAX_LOCAL_TURN, SessionCommand, SessionEvent},
         tools,
     },
 };
@@ -976,12 +979,6 @@ fn apply(
                     {
                         return Err(Error::protocol("Invalid Connected Agents turn input."));
                     }
-                    tools::record_turn(
-                        &state.root,
-                        &session.address.session_id,
-                        &turn_id,
-                        turn.upload_result,
-                    )?;
                     let mut text = turn.text;
                     if !turn.references.is_empty() || turn.draft.is_some() {
                         text.push_str(&format!(
@@ -991,6 +988,19 @@ fn apply(
                             })
                         ));
                     }
+                    if text.len() > MAX_LOCAL_TURN {
+                        return Err(Error::new(
+                            6,
+                            "turn_input_rejected",
+                            "The assembled turn exceeds the local limit.",
+                        ));
+                    }
+                    tools::record_turn(
+                        &state.root,
+                        &session.address.session_id,
+                        &turn_id,
+                        turn.upload_result,
+                    )?;
                     host.dispatch(SessionCommand::Send { id, turn_id, text })
                 }
                 "interrupt" => host.dispatch(SessionCommand::Interrupt {
@@ -1019,6 +1029,7 @@ fn apply(
             SessionEvent::Accepted { .. }
             | SessionEvent::Started { .. }
             | SessionEvent::Completed { .. }
+            | SessionEvent::Rejected { .. }
             | SessionEvent::ApprovalResolved { .. },
         ) => return Ok(Vec::new()),
         Ok(SessionEvent::CompletedReceipt { .. }) if frame.kind == "session_permissions" => {
@@ -1039,6 +1050,10 @@ fn apply(
         {
             command_stage(frame, "continue_in_terminal")?
         }
+        Err(error) if error.code() == "turn_input_rejected" => rejected_turn(
+            &session.address,
+            frame.turn_id.as_deref().ok_or_else(reconnect_relay)?,
+        )?,
         _ => command_stage(frame, "outcome_unknown")?,
     };
     Ok(vec![final_frame])

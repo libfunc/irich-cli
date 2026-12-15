@@ -36,7 +36,7 @@ use super::{
 const MAX_CONTROL_FRAME: u64 = 2 * 1024 * 1024;
 // Website text has its own 32 KiB budget. The worker also receives bounded
 // references and an optional draft in the same local user message.
-const MAX_LOCAL_TURN: usize = 1024 * 1024;
+pub(super) const MAX_LOCAL_TURN: usize = 1024 * 1024;
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(45);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const OFFER_TTL: u64 = 600;
@@ -105,6 +105,9 @@ pub enum SessionEvent {
         local_command: Option<LocalCommandStatus>,
     },
     Busy {
+        id: String,
+    },
+    Rejected {
         id: String,
     },
     CompletedReceipt {
@@ -1290,12 +1293,13 @@ impl Worker {
             SessionCommand::Send { id, turn_id, text } => {
                 require_id(&id)?;
                 require_id(&turn_id)?;
-                if text.trim().is_empty()
-                    || text.len() > MAX_LOCAL_TURN
-                    || record.stage != Stage::Ready
-                    || self.closing
-                {
+                if record.stage != Stage::Ready || self.closing {
                     return Err(reconnect());
+                }
+                if text.trim().is_empty() || text.len() > MAX_LOCAL_TURN {
+                    let event = SessionEvent::Rejected { id };
+                    record.enqueue(path, event.clone())?;
+                    return Ok(event);
                 }
                 if record.pending.is_some() {
                     record
@@ -1488,7 +1492,11 @@ impl Worker {
         if let Some(pending) = &mut record.pending
             && !matches!(
                 record.deliveries.outcome(&pending.id),
-                Some(SessionEvent::Completed { .. } | SessionEvent::Busy { .. })
+                Some(
+                    SessionEvent::Completed { .. }
+                        | SessionEvent::Busy { .. }
+                        | SessionEvent::Rejected { .. }
+                )
             )
             && !matches!(
                 record.command_outcomes.get(&pending.id),
@@ -1675,6 +1683,20 @@ impl Worker {
                         record.enqueue(
                             path,
                             SessionEvent::Busy {
+                                id: pending.id.clone(),
+                            },
+                        )?;
+                    }
+                }
+                Ok(AdapterEvent::Rejected) => {
+                    if let Some(pending) = record
+                        .pending
+                        .as_ref()
+                        .filter(|pending| pending.stage == CommandStage::Sending)
+                    {
+                        record.enqueue(
+                            path,
+                            SessionEvent::Rejected {
                                 id: pending.id.clone(),
                             },
                         )?;
