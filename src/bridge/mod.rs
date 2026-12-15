@@ -1,6 +1,7 @@
 mod adapters;
 mod approvals;
 mod channel;
+mod claude_workspace;
 mod config;
 mod delivery;
 mod journal;

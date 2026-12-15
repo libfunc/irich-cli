@@ -22,6 +22,7 @@ use crate::{
     api::{Error, Result},
     bridge::{
         channel::{self, Action, ChannelConfig, Reply},
+        claude_workspace,
         config::{Harness, ProfileMode},
         journal,
         terminal::{ProcessIdentity, SocketIdentity, owner_uid},
@@ -52,10 +53,10 @@ impl Adapter for Claude {
                 .issues
                 .push("Select a private --claude-home for this agent.".into());
         }
-        if cfg.mode != ProfileMode::Custom {
-            result
-                .issues
-                .push("The selected Claude Code restrictions have not been verified.".into());
+        if let Err(error) = require_profile(cfg) {
+            result.issues.push(error.message().to_owned());
+        } else if cfg.mode == ProfileMode::Workspace {
+            result.issues.push("Workspace checks the effective native file and shell restrictions before interactive startup.".into());
         }
         result.issues.push(match selection(cfg) {
             Ok(Selection::Development) => "Development channel explicitly enabled. Confirm its activation in the local terminal.".into(),
@@ -84,6 +85,7 @@ impl Adapter for Claude {
         let command = prepare(
             &spec.agent,
             &spec.runtime_dir,
+            &spec.private_state,
             &id,
             false,
             spec.model.as_deref(),
@@ -207,6 +209,7 @@ impl Endpoint {
             || channel.claude_home != home(cfg)?
             || channel.development != cfg.claude_development_channel
             || channel.server_name != selection(cfg)?.server_name()
+            || channel.workspace_scope.is_some() != (cfg.mode == ProfileMode::Workspace)
         {
             return Err(channel::unavailable());
         }
@@ -392,6 +395,7 @@ fn run(endpoint: Endpoint, mut owned: Option<OwnedTerminal>) -> LiveSession {
 fn prepare(
     cfg: &AgentConfig,
     runtime: &Path,
+    private_state: &Path,
     thread: &str,
     resumed: bool,
     model: Option<&str>,
@@ -412,6 +416,35 @@ fn prepare(
     if resumed {
         ensure_not_live(home, thread)?;
     }
+    let diagnostic = runtime.join(channel::DIAGNOSTIC);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&diagnostic)
+        .map_err(|_| Error::local("Could not prepare private Claude channel diagnostics."))?;
+    let mut command = base(cfg, home);
+    let workspace_scope = if cfg.mode == ProfileMode::Workspace {
+        let scope = claude_workspace::Scope::prepare(
+            runtime,
+            private_state,
+            &cfg.workspace,
+            home,
+            base(cfg, home),
+        )?;
+        claude_workspace::configure(&mut command, runtime);
+        Some(scope)
+    } else {
+        let settings = runtime.join(claude_workspace::SETTINGS_FILE);
+        journal::save(
+            &settings,
+            &json!({
+                "permissions":{"disableBypassPermissionsMode":"disable"}
+            }),
+        )?;
+        command.arg("--settings").arg(settings);
+        None
+    };
     journal::save(
         &runtime.join(channel::SETTINGS),
         &ChannelConfig {
@@ -426,27 +459,11 @@ fn prepare(
             development: cfg.claude_development_channel,
             server_name: selection.server_name(),
             resumed,
+            workspace_scope,
         },
     )?;
-    let diagnostic = runtime.join(channel::DIAGNOSTIC);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&diagnostic)
-        .map_err(|_| Error::local("Could not prepare private Claude channel diagnostics."))?;
-    let settings = runtime.join("settings.json");
-    journal::save(
-        &settings,
-        &json!({
-            "permissions":{"disableBypassPermissionsMode":"disable"}
-        }),
-    )?;
-    let mut command = base(cfg, home);
     command
         .args([if resumed { "--resume" } else { "--session-id" }, thread])
-        .arg("--settings")
-        .arg(settings)
         .arg("--debug")
         .arg("mcp")
         .arg("--debug-file")
@@ -483,8 +500,12 @@ fn prepare(
 fn require_profile(cfg: &AgentConfig) -> Result<()> {
     let issue = match cfg.mode {
         ProfileMode::Custom => return Ok(()),
+        ProfileMode::Workspace if !cfg!(target_os = "macos") => {
+            "Claude Code Workspace is qualified only on macOS."
+        }
+        ProfileMode::Workspace if cfg.claude_development_channel => return Ok(()),
         ProfileMode::Workspace => {
-            "Claude Code Workspace filesystem and shell restrictions have not been verified."
+            "Claude Workspace requires an explicitly selected development channel for its restricted MCP configuration."
         }
         ProfileMode::IrichOnly => {
             "The exclusive i.rich tool inventory has not been verified for an interactive Claude Code session."
@@ -539,8 +560,13 @@ pub(super) fn open_interactive(
         ));
     }
     validate_id(resume)?;
+    if cfg.mode == ProfileMode::Workspace {
+        return Err(claude_workspace::unavailable(
+            "Choose a new Claude Workspace session to verify its policy from startup.",
+        ));
+    }
     let runtime = super::runtime_dir()?;
-    let mut command = prepare(cfg, runtime.path(), resume, true, None)?;
+    let mut command = prepare(cfg, runtime.path(), runtime.path(), resume, true, None)?;
     let socket = runtime.path().join(channel::SOCKET);
     // Print the actual locator before transferring this terminal to Claude.
     // Sharing still verifies the live session and its admitted channel.
@@ -584,7 +610,12 @@ fn effective_profile(cfg: &AgentConfig, inherited: bool) -> EffectiveProfile {
     EffectiveProfile {
         mode: cfg.mode,
         inherited,
-        sandbox: "locally_configured".into(),
+        sandbox: if cfg.mode == ProfileMode::Workspace {
+            "workspace_read_write"
+        } else {
+            "locally_configured"
+        }
+        .into(),
         approval_policy: "local_terminal".into(),
         model: "locally_configured".into(),
     }

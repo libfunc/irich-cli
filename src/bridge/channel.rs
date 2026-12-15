@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{
+    claude_workspace,
     config::ProfileMode,
     journal,
     terminal::{ProcessIdentity, owner_uid},
@@ -47,6 +48,8 @@ pub struct ChannelConfig {
     pub development: bool,
     pub server_name: String,
     pub resumed: bool,
+    #[serde(default)]
+    pub workspace_scope: Option<claude_workspace::Scope>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -277,10 +280,7 @@ impl ChannelState {
         } else if matches!(request.action, Action::Detach) {
             self.current = None;
             Reply::Detached
-        } else if !self.initialized
-            || !self.discovered
-            || !self.admission.confirm(directory, &cfg.server_name)
-        {
+        } else if !self.initialized || !self.discovered || !self.admission.confirm(directory, cfg) {
             Reply::Unavailable
         } else if let Ok(native) = native_session(&cfg.claude_home, parent.pid)
             && native.session_id == cfg.thread_id
@@ -379,14 +379,20 @@ struct Admission {
     file_id: Option<(u64, u64)>,
     offset: u64,
     registered: bool,
+    workspace_sandbox: bool,
 }
 
 impl Admission {
-    fn confirm(&mut self, directory: &Path, server: &str) -> bool {
-        self.read(directory, server).unwrap_or(false)
+    fn confirm(&mut self, directory: &Path, cfg: &ChannelConfig) -> bool {
+        self.read(directory, cfg).unwrap_or(false)
+            && (cfg.profile != ProfileMode::Workspace
+                || (self.workspace_sandbox
+                    && cfg.workspace_scope.as_ref().is_some_and(|scope| {
+                        scope.is_current(directory, &cfg.workspace, &cfg.claude_home)
+                    })))
     }
 
-    fn read(&mut self, directory: &Path, server: &str) -> Result<bool> {
+    fn read(&mut self, directory: &Path, cfg: &ChannelConfig) -> Result<bool> {
         const MAX_UNCHECKED: u64 = 2 * 1024 * 1024;
         let mut file = safe_file(&directory.join(DIAGNOSTIC))?;
         let metadata = file.metadata().map_err(|_| unavailable())?;
@@ -401,13 +407,18 @@ impl Admission {
         if unchecked > MAX_UNCHECKED {
             // Admission can be withdrawn. Never trade bounded reads for stale proof.
             self.registered = false;
+            self.workspace_sandbox = false;
             self.offset = metadata.len();
             return Ok(false);
         }
         file.seek(SeekFrom::Start(self.offset))
             .map_err(|_| unavailable())?;
         let mut input = BufReader::new(file.take(unchecked));
-        let prefix = format!(" [DEBUG] MCP server \"{server}\": ");
+        let prefix = format!(" [DEBUG] MCP server \"{}\": ", cfg.server_name);
+        let workspace_marker = format!(
+            "Sandbox: blockReadsOutsideWorkingDirectories: {} stays under an existing denyRead and is not re-opened",
+            cfg.workspace.display()
+        );
         let mut bytes = Vec::new();
         loop {
             bytes.clear();
@@ -418,12 +429,22 @@ impl Admission {
                 return Ok(count == 0 && self.registered);
             }
             self.offset += count as u64;
+            let line = String::from_utf8_lossy(&bytes);
+            let line = line.trim_end();
+            if cfg.profile == ProfileMode::Workspace
+                && let Some((_, diagnostic)) = line.split_once(" [DEBUG] ")
+            {
+                if diagnostic == workspace_marker {
+                    self.workspace_sandbox = true;
+                } else if diagnostic.starts_with("Failed to initialize sandbox:")
+                    || diagnostic.starts_with("Sandbox: blockReadsOutsideWorkingDirectories: the relaxed filesystem policy")
+                {
+                    self.workspace_sandbox = false;
+                }
+            }
             // MCP initialization also succeeds for a blocked channel. Only the
             // local vendor's channel registration diagnostic enables delivery.
-            if let Some((_, status)) = String::from_utf8_lossy(&bytes)
-                .trim_end()
-                .split_once(&prefix)
-            {
+            if let Some((_, status)) = line.split_once(&prefix) {
                 if matches!(
                     status,
                     "Channel notifications registered"

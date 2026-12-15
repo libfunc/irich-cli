@@ -109,7 +109,9 @@ irich bridge start --agent analyst
 
 For local channel development, choose `--claude-development-channel` in place of the plugin option. Confirm development channel activation in the Claude terminal. Check `irich bridge status` for the session ID and use `irich bridge attach SESSION_ID` to enter its terminal.
 
-To connect a stopped existing conversation, use `irich bridge claude-resume --agent analyst --thread CLAUDE_SESSION_UUID` in a terminal. Follow the printed share command from a second terminal once the channel is ready. Approval prompts and generation interrupts remain in Claude Code. The Workspace and i.rich only profiles require separate verification before they can be offered for Claude Code.
+To connect a stopped existing conversation, use `irich bridge claude-resume --agent analyst --thread CLAUDE_SESSION_UUID` in a terminal. Follow the printed share command from a second terminal once the channel is ready. Approval prompts and generation interrupts remain in Claude Code.
+
+The Claude Workspace development path requires macOS, a dedicated signed-in Claude configuration, and a native policy check that confirms both working-directory file limits and the strict shell sandbox. It currently applies to a new managed launch using the explicitly selected development channel. An overriding or unverified managed policy keeps Workspace unavailable. Standard plugin admission with Workspace and the i.rich only profile are separate verification gates.
 
 ## Output and exit codes
 
