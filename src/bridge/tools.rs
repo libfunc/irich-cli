@@ -156,6 +156,7 @@ enum Response {
     Tab {
         id: String,
         route_generation: String,
+        route_lost: bool,
     },
     Upload {
         output: OutputRef,
@@ -356,6 +357,7 @@ impl BridgeTools {
                     Response::Tab {
                         id: tab.tab_id.clone(),
                         route_generation: tab.route_generation.clone(),
+                        route_lost: false,
                     },
                 )
             }
@@ -492,8 +494,10 @@ impl BridgeTools {
             self.tab(&frame, address);
             return;
         }
-        let Some(id) = &frame.request_id else { return };
-        let Some(wait) = self.waiting.get(id) else {
+        let Some(request_id) = &frame.request_id else {
+            return;
+        };
+        let Some(wait) = self.waiting.get(request_id) else {
             return;
         };
         if wait.address != *address || wait.turn != frame.turn_id || wait.turn != binding.turn_id {
@@ -508,14 +512,50 @@ impl BridgeTools {
         if frame.kind != expected && (frame.kind != "error" || frame.id != wait.frame_id) {
             return;
         }
-        let wait = self.waiting.remove(id).expect("verified RPC");
-        if frame.kind == "error" {
-            let mut stream = wait.stream;
-            let code = frame.payload["code"].as_str().unwrap_or("outcome_unknown");
-            let _ = send(&mut stream, &tool_error(code));
-            return;
+        let mut tab_receipt = None;
+        if let Response::Tab {
+            id,
+            route_generation,
+            route_lost,
+        } = &wait.response
+        {
+            if Instant::now() >= wait.expires {
+                return;
+            }
+            if frame.kind == "error" {
+                if *route_lost
+                    && !matches!(
+                        frame.payload["code"].as_str(),
+                        Some("outcome_unknown" | "stale_control" | "tab_unavailable")
+                    )
+                {
+                    return;
+                }
+            } else {
+                if frame.payload["tab_id"] != *id
+                    || frame.payload["route_generation"] != *route_generation
+                {
+                    return;
+                }
+                if frame.payload["error"]["code"] == "stale_control" {
+                    tab_receipt = sanitized_tab_receipt(&frame.payload);
+                    if tab_receipt.is_none() {
+                        return;
+                    }
+                } else if *route_lost {
+                    return;
+                }
+            }
         }
-        self.deliver(wait, frame);
+        let mut wait = self.waiting.remove(request_id).expect("verified RPC");
+        if let Some(receipt) = tab_receipt {
+            let _ = send(&mut wait.stream, &receipt);
+        } else if frame.kind == "error" {
+            let code = frame.payload["code"].as_str().unwrap_or("outcome_unknown");
+            let _ = send(&mut wait.stream, &tool_error(code));
+        } else {
+            self.deliver(wait, frame);
+        }
     }
 
     fn deliver(&mut self, wait: Waiting, frame: Frame) {
@@ -565,26 +605,8 @@ impl BridgeTools {
                 }
                 let _ = send(&mut stream, &frame.payload);
             }
-            Response::Tab {
-                id,
-                route_generation,
-            } => {
-                let active =
-                    self.tabs
-                        .get(&wait.address.session_id)
-                        .is_some_and(|(address, tab)| {
-                            address == &wait.address
-                                && tab.tab_id == id
-                                && tab.route_generation == route_generation
-                        });
-                if active
-                    && frame.payload["tab_id"] == id
-                    && frame.payload["route_generation"] == route_generation
-                {
-                    let _ = send(&mut stream, &frame.payload);
-                } else {
-                    let _ = send(&mut stream, &tool_error("tab_unavailable"));
-                }
+            Response::Tab { .. } => {
+                let _ = send(&mut stream, &frame.payload);
             }
             transfer => {
                 let Ok(permit) = frame.data::<Permit>() else {
@@ -671,33 +693,46 @@ impl BridgeTools {
             }
         }
         let active = self.tabs.get(&address.session_id);
-        self.waiting.retain(|_, waiting| {
-            if waiting.address != *address {
-                return true;
+        for waiting in self.waiting.values_mut() {
+            if waiting.address == *address
+                && let Response::Tab {
+                    id,
+                    route_generation,
+                    route_lost,
+                } = &mut waiting.response
+                && !active.is_some_and(|(scope, tab)| {
+                    scope == address
+                        && tab.tab_id == *id
+                        && tab.route_generation == *route_generation
+                })
+            {
+                // Keep only the pending correlation until the relay's terminal
+                // receipt or the existing timeout. A later rebind cannot revive it.
+                *route_lost = true;
             }
-            let Response::Tab {
-                id,
-                route_generation,
-            } = &waiting.response
-            else {
-                return true;
-            };
-            if active.is_some_and(|(_, tab)| {
-                tab.tab_id == *id && tab.route_generation == *route_generation
-            }) {
-                return true;
-            }
-            let _ = send(
-                &mut waiting.stream,
-                &tool_error(if active.is_some() {
-                    "stale_control"
-                } else {
-                    "tab_unavailable"
-                }),
-            );
-            false
-        });
+        }
     }
+}
+
+fn sanitized_tab_receipt(payload: &Value) -> Option<Value> {
+    if payload["ok"] != false {
+        return None;
+    }
+    let mut receipt = tool_error("stale_control");
+    receipt["ok"] = json!(false);
+    receipt["tab_id"] = payload["tab_id"].clone();
+    receipt["route_generation"] = payload["route_generation"].clone();
+    if let Some(steps) = payload.get("completed_steps") {
+        let steps: Vec<u32> = serde_json::from_value(steps.clone()).ok()?;
+        if steps.len() > 40
+            || steps.iter().any(|step| *step >= 40)
+            || steps.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        receipt["completed_steps"] = json!(steps);
+    }
+    Some(receipt)
 }
 
 impl Drop for BridgeTools {
@@ -975,6 +1010,81 @@ mod tests {
             }),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn stale_tab_waits_for_the_matching_safe_terminal_receipt() {
+        let evidence = tempfile::tempdir().unwrap();
+        let profile = Profile::fixture("http://127.0.0.1", evidence.path().to_owned());
+        let state = crate::bridge::config::StateDir::open(&profile).unwrap();
+        let device = DeviceIdentity {
+            id: journal::random_id().unwrap(),
+            secret: "test-bearer".to_owned(),
+        };
+        let client = BridgeClient::new(&profile, &state, None).unwrap();
+        let mut bridge = BridgeTools::new(&client, &device).unwrap();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../contracts/connected/examples.json")).unwrap();
+        let binding: RelayBinding =
+            serde_json::from_value(fixtures["bridge_welcome"]["payload"]["bindings"][0].clone())
+                .unwrap();
+        let bindings = std::slice::from_ref(&binding);
+        let fixture =
+            |name: &str| -> Frame { serde_json::from_value(fixtures[name].clone()).unwrap() };
+        for transition in ["tab_route", "tab_unbind"] {
+            bridge.receive(fixture("tab_binding"), bindings);
+            let mut request = fixture("tab_request");
+            request.payload["type"] = json!("act");
+            request.payload["payload"] = json!({"steps":[{}]});
+            let (model, broker) = UnixStream::pair().unwrap();
+            model
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            bridge.wait_for(
+                request.clone(),
+                Response::Tab {
+                    id: request.payload["tab_id"].as_str().unwrap().to_owned(),
+                    route_generation: "1".to_owned(),
+                    route_lost: false,
+                },
+                broker,
+            );
+            bridge.receive(fixture(transition), bindings);
+            bridge.receive(fixture("tab_binding"), bindings);
+            bridge.receive(fixture("tab_reply"), bindings);
+
+            let reply = if transition == "tab_route" {
+                let mut receipt = fixture("tab_failure");
+                receipt.payload["error"]["message"] = json!("viewer-secret");
+                receipt
+            } else {
+                Frame {
+                    kind: "error".to_owned(),
+                    payload: json!({"code":"outcome_unknown","message":"viewer-secret"}),
+                    ..request.clone()
+                }
+            };
+            let mut unrelated = reply.clone();
+            unrelated.turn_id = Some(journal::random_id().unwrap());
+            bridge.receive(unrelated, bindings);
+            if transition == "tab_unbind" {
+                let mut unrelated = reply.clone();
+                unrelated.id = journal::random_id().unwrap();
+                unrelated.payload["code"] = json!("tab_unavailable");
+                bridge.receive(unrelated, bindings);
+            }
+            bridge.receive(reply, bindings);
+
+            let receipt: Value = read(&mut BufReader::new(model)).unwrap();
+            assert!(receipt.get("result").is_none(), "{receipt}");
+            assert!(!receipt.to_string().contains("viewer-secret"), "{receipt}");
+            if transition == "tab_route" {
+                assert_eq!(receipt["error"]["code"], "stale_control");
+                assert_eq!(receipt["completed_steps"], json!([0]));
+            } else {
+                assert_eq!(receipt["error"]["code"], "outcome_unknown");
+            }
+        }
     }
 
     #[test]
