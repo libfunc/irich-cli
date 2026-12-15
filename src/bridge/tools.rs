@@ -259,15 +259,10 @@ impl BridgeTools {
             }
             timely
         });
-        let Ok((mut stream, _)) = self.listener.accept() else {
+        let Ok((stream, _)) = self.listener.accept() else {
             return Ok(());
         };
-        stream
-            .set_read_timeout(Some(Duration::from_millis(300)))
-            .map_err(|_| unavailable())?;
-        stream
-            .set_write_timeout(Some(Duration::from_millis(300)))
-            .map_err(|_| unavailable())?;
+        let mut stream = configure_request_stream(stream)?;
         if self.waiting.len() >= 32 {
             let _ = send(&mut stream, &tool_error("outcome_unknown"));
             return Ok(());
@@ -767,6 +762,18 @@ fn rpc(binding: &RelayBinding, kind: &str, payload: Value, response: Response) -
     })
 }
 
+fn configure_request_stream(stream: UnixStream) -> Result<UnixStream> {
+    // On macOS accept inherits the listener's nonblocking flag.
+    stream.set_nonblocking(false).map_err(|_| unavailable())?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .map_err(|_| unavailable())?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(300)))
+        .map_err(|_| unavailable())?;
+    Ok(stream)
+}
+
 fn read<T: DeserializeOwned>(reader: &mut impl BufRead) -> Result<T> {
     let mut bytes = Vec::new();
     reader
@@ -978,6 +985,25 @@ mod tests {
     use super::*;
     use crate::auth::Profile;
     use std::net::TcpListener;
+
+    #[test]
+    fn accepted_tool_stream_waits_for_the_request_frame() {
+        let runtime = adapters::runtime_dir().unwrap();
+        let path = runtime.path().join("tools.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let stream = configure_request_stream(accepted).unwrap();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            send(&mut client, &json!({"name":"irich_list"})).unwrap();
+        });
+        let mut reader = BufReader::new(stream);
+        let request = read::<Value>(&mut reader);
+        writer.join().unwrap();
+        assert_eq!(request.unwrap(), json!({"name":"irich_list"}));
+    }
 
     fn reserve(
         tools: &mut BridgeTools,
