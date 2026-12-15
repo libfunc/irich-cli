@@ -31,6 +31,15 @@ pub struct AgentOptions {
     pub binary: Option<PathBuf>,
     #[arg(long)]
     pub codex_home: Option<PathBuf>,
+    /// Dedicated Claude Code configuration and login directory.
+    #[arg(long)]
+    pub claude_home: Option<PathBuf>,
+    /// Locally opt in to testing the Claude development channel.
+    #[arg(long)]
+    pub claude_development_channel: bool,
+    /// Installed and allowlisted Claude channel plugin, as plugin@marketplace.
+    #[arg(long, conflicts_with = "claude_development_channel")]
+    pub claude_channel_plugin: Option<String>,
     #[arg(long)]
     pub name: Option<String>,
     #[arg(long)]
@@ -52,6 +61,12 @@ pub struct AgentUpdate {
     pub binary: Option<PathBuf>,
     #[arg(long)]
     pub codex_home: Option<PathBuf>,
+    #[arg(long)]
+    pub claude_home: Option<PathBuf>,
+    #[arg(long)]
+    pub claude_development_channel: Option<bool>,
+    #[arg(long)]
+    pub claude_channel_plugin: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -65,6 +80,12 @@ pub struct AgentConfig {
     pub harness: Harness,
     pub binary: PathBuf,
     pub codex_home: Option<PathBuf>,
+    #[serde(default)]
+    pub claude_home: Option<PathBuf>,
+    #[serde(default)]
+    pub claude_development_channel: bool,
+    #[serde(default)]
+    pub claude_channel_plugin: Option<String>,
     pub revision: u64,
 }
 
@@ -178,6 +199,13 @@ impl StateDir {
                     .unwrap_or(Path::new(options.harness.binary_name())),
             )?,
             codex_home: options.codex_home.as_deref().map(directory).transpose()?,
+            claude_home: options.claude_home.as_deref().map(directory).transpose()?,
+            claude_development_channel: options.claude_development_channel,
+            claude_channel_plugin: options
+                .claude_channel_plugin
+                .as_deref()
+                .map(channel_plugin)
+                .transpose()?,
             revision: 1,
         };
         agents.push(agent.clone());
@@ -211,9 +239,25 @@ impl StateDir {
         if let Some(home) = &options.codex_home {
             agent.codex_home = Some(directory(home)?);
         }
+        if let Some(home) = &options.claude_home {
+            agent.claude_home = Some(directory(home)?);
+        }
+        if let Some(development) = options.claude_development_channel {
+            agent.claude_development_channel = development;
+            if development {
+                agent.claude_channel_plugin = None;
+            }
+        }
+        if let Some(plugin) = &options.claude_channel_plugin {
+            agent.claude_channel_plugin = Some(channel_plugin(plugin)?);
+            agent.claude_development_channel = false;
+        }
         if agent.workspace != previous.workspace
             || agent.binary != previous.binary
             || agent.codex_home != previous.codex_home
+            || agent.claude_home != previous.claude_home
+            || agent.claude_development_channel != previous.claude_development_channel
+            || agent.claude_channel_plugin != previous.claude_channel_plugin
             || agent.mode != previous.mode
         {
             agent.revision = agent
@@ -266,6 +310,25 @@ fn validate_alias(alias: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn channel_plugin(plugin: &str) -> Result<String> {
+    let is_component = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 64
+            && value.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
+    };
+    if !plugin
+        .split_once('@')
+        .is_some_and(|(name, marketplace)| is_component(name) && is_component(marketplace))
+    {
+        return Err(Error::usage(
+            "Use plugin@marketplace for the approved Claude Code channel.",
+        ));
+    }
+    Ok(plugin.to_owned())
 }
 
 fn display_name(name: &str) -> Result<String> {

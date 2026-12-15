@@ -17,6 +17,7 @@ use super::{
 use crate::{
     api::{Error, Result},
     bridge::{
+        approvals::{CodexRequest, OpenApproval},
         config::ProfileMode,
         terminal::{ProcessIdentity, SocketIdentity, TerminalTarget},
     },
@@ -124,7 +125,7 @@ impl Adapter for Codex {
         })
     }
 
-    fn start(&self, spec: LaunchSpec) -> Result<LiveSession> {
+    fn start(&self, spec: LaunchSpec<'_>) -> Result<LiveSession> {
         let cfg = &spec.agent;
         if cfg.mode == ProfileMode::IrichOnly {
             return Err(profile_error(
@@ -190,9 +191,10 @@ impl Adapter for Codex {
         };
         let Server { rpc, mut child, .. } = server;
         let processes = OwnedProcesses {
-            app: child.0.take().expect("an opened server owns its child"),
+            app: child.0.take(),
+            verified_app: source.process.clone(),
             terminal,
-            tui,
+            tui: Some(tui),
         };
         Ok(run_adapter(rpc, source, Some(processes)))
     }
@@ -225,6 +227,39 @@ impl Adapter for Codex {
         source.profile =
             Some(Policy::new(&spec.agent, &[])?.effective_profile(&spec.agent, &response, true)?);
         Ok(run_adapter(rpc, spec.source, None))
+    }
+
+    fn recover(
+        &self,
+        spec: AttachSpec,
+        terminal: Option<TerminalTarget>,
+        managed: bool,
+    ) -> Result<LiveSession> {
+        let source = spec.source;
+        let (mut rpc, _) = Rpc::open(&source.socket, Some(&source.process))?;
+        let profile = source.profile.as_ref().ok_or_else(unavailable)?;
+        if profile.mode != spec.agent.mode || profile.inherited == managed {
+            return Err(unavailable());
+        }
+        rpc.check_home(configured_home(&spec.agent).as_deref())?;
+        rpc.require_loaded(&source.thread_id, false)?;
+        rpc.check_queue(&source.thread_id)?;
+        if !rpc.logged_in()? {
+            return Err(login_required());
+        }
+        let owned = if managed {
+            Some(OwnedProcesses {
+                verified_app: source.process.clone(),
+                app: None,
+                terminal: terminal
+                    .filter(TerminalTarget::is_live)
+                    .ok_or_else(unavailable)?,
+                tui: None,
+            })
+        } else {
+            None
+        };
+        Ok(run_adapter(rpc, source, owned))
     }
 }
 
@@ -770,16 +805,31 @@ fn unavailable() -> Error {
 }
 
 struct OwnedProcesses {
-    app: Child,
+    app: Option<Child>,
+    verified_app: ProcessIdentity,
     terminal: TerminalTarget,
-    tui: Child,
+    tui: Option<Child>,
 }
 
 impl OwnedProcesses {
     fn stop(&mut self) -> Result<()> {
-        let terminal = self.terminal.stop_owned(&mut self.tui);
-        let app = stop_child(&mut self.app);
+        let terminal = match &mut self.tui {
+            Some(child) => self.terminal.stop_owned(child),
+            None => self.terminal.stop_recovered(),
+        };
+        let app = match &mut self.app {
+            Some(child) => stop_child(child),
+            None => self.verified_app.stop_recovered(),
+        };
         terminal.and(app)
+    }
+
+    fn live(&mut self) -> bool {
+        self.terminal.is_live()
+            && match &mut self.app {
+                Some(child) => child.try_wait().is_ok_and(|status| status.is_none()),
+                None => self.verified_app.is_live(),
+            }
     }
 }
 
@@ -813,8 +863,8 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                                 break;
                             }
                             for event in early {
-                                if let Some(finished) = turn.apply(event) {
-                                    let _ = outgoing.send(finished);
+                                turn.apply(event, &outgoing);
+                                if turn.finished {
                                     break;
                                 }
                             }
@@ -855,6 +905,22 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                         }
                     }
                 }
+                Ok(AdapterCommand::Answer {
+                    turn_id,
+                    request_id,
+                    decision,
+                }) => {
+                    if let Some(response) = active
+                        .as_mut()
+                        .filter(|turn| turn.id == turn_id && !turn.contaminated)
+                        .and_then(|turn| turn.approval.as_mut())
+                        .and_then(|approval| approval.answer(&request_id, decision))
+                        && rpc.write(response).is_err()
+                    {
+                        let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
+                        break;
+                    }
+                }
                 Ok(AdapterCommand::Stop) => {
                     stop_requested = true;
                     break;
@@ -882,9 +948,15 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                     break;
                 }
             }
+            if let Some(turn) = &mut active
+                && turn.approval.as_ref().is_some_and(OpenApproval::expired)
+            {
+                let approval = turn.approval.take().expect("the expired approval");
+                let status = approval.timeout_outcome();
+                let _ = outgoing.send(approval.resolved(&turn.id, status));
+            }
             if let Some(processes) = &mut owned
-                && (processes.app.try_wait().ok().flatten().is_some()
-                    || !processes.terminal.is_live())
+                && !processes.live()
             {
                 let _ = outgoing.send(if active.is_some() {
                     AdapterEvent::OutcomeUnknown
@@ -901,6 +973,8 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
     LiveSession {
         source,
         terminal,
+        interrupt: true,
+        approvals: true,
         commands,
         events,
     }
@@ -1083,6 +1157,7 @@ impl EarlyEvents {
                 received_remote_input: false,
                 contaminated: self.overflow,
                 finished: false,
+                approval: None,
             },
             self.events,
         )
@@ -1096,6 +1171,7 @@ struct Turn {
     received_remote_input: bool,
     contaminated: bool,
     finished: bool,
+    approval: Option<OpenApproval>,
 }
 
 struct AssistantItem {
@@ -1115,13 +1191,22 @@ enum TurnDetail {
     Message { item_id: String, text: String },
     User { client_id: Option<String> },
     Completed(TurnStatus),
+    Approval(CodexRequest),
+    NativeApprovalClosed(Value),
+    CommandResult { item_id: String, status: String },
 }
 
 impl TurnEvent {
     fn read(thread: &str, message: &Value) -> Option<Self> {
         let params = &message["params"];
-        if params["threadId"].as_str()? != thread || message.get("id").is_some() {
+        if params["threadId"].as_str()? != thread {
             return None;
+        }
+        if message.get("id").is_some() {
+            return Some(Self {
+                turn_id: params["turnId"].as_str()?.to_owned(),
+                detail: TurnDetail::Approval(CodexRequest::read(message)?),
+            });
         }
         let item = &params["item"];
         let (turn_id, detail) = match message["method"].as_str()? {
@@ -1144,6 +1229,17 @@ impl TurnEvent {
                 TurnDetail::User {
                     client_id: item["clientId"].as_str().map(str::to_owned),
                 },
+            ),
+            "item/completed" if item["type"] == "commandExecution" => (
+                params["turnId"].as_str()?,
+                TurnDetail::CommandResult {
+                    item_id: item["id"].as_str()?.to_owned(),
+                    status: item["status"].as_str()?.to_owned(),
+                },
+            ),
+            "serverRequest/resolved" => (
+                "",
+                TurnDetail::NativeApprovalClosed(params.get("requestId")?.clone()),
             ),
             "turn/started" => (params["turn"]["id"].as_str()?, TurnDetail::Started),
             "turn/completed" => {
@@ -1172,14 +1268,26 @@ impl TurnEvent {
                 }
                 TurnDetail::User { client_id } => client_id.as_ref().map_or(0, String::len),
                 TurnDetail::Started | TurnDetail::Completed(_) => 0,
+                TurnDetail::Approval(request) => request.bytes(),
+                TurnDetail::NativeApprovalClosed(id) => id.to_string().len(),
+                TurnDetail::CommandResult { item_id, status } => item_id.len() + status.len(),
             }
     }
 }
 
 impl Turn {
-    fn apply(&mut self, event: TurnEvent) -> Option<AdapterEvent> {
-        if event.turn_id != self.id || self.finished {
-            return None;
+    fn apply(&mut self, event: TurnEvent, outgoing: &SyncSender<AdapterEvent>) {
+        if self.finished {
+            return;
+        }
+        if let TurnDetail::NativeApprovalClosed(id) = &event.detail {
+            if let Some(approval) = &mut self.approval {
+                approval.native_closed(id);
+            }
+            return;
+        }
+        if event.turn_id != self.id {
+            return;
         }
         match event.detail {
             TurnDetail::Started => {}
@@ -1190,12 +1298,39 @@ impl Turn {
                     self.received_remote_input = true;
                 } else {
                     self.contaminated = true;
+                    self.close_approval(outgoing);
                 }
             }
+            TurnDetail::Approval(request) => {
+                if self.received_remote_input
+                    && !self.contaminated
+                    && self.approval.is_none()
+                    && let Ok(approval) = request.open(&self.id)
+                {
+                    let _ = outgoing.send(AdapterEvent::ApprovalRequested {
+                        turn_id: self.id.clone(),
+                        prompt: approval.prompt.clone(),
+                    });
+                    self.approval = Some(approval);
+                }
+            }
+            TurnDetail::CommandResult { item_id, status } => {
+                if let Some(status) = self
+                    .approval
+                    .as_ref()
+                    .and_then(|approval| approval.final_status(&item_id, &status))
+                {
+                    let approval = self.approval.take().expect("the completed approval");
+                    let _ = outgoing.send(approval.resolved(&self.id, status));
+                }
+            }
+            TurnDetail::NativeApprovalClosed(_) => unreachable!(),
             TurnDetail::Completed(status) => {
                 self.finished = true;
+                self.close_approval(outgoing);
                 if !self.received_remote_input || self.contaminated {
-                    return Some(AdapterEvent::OutcomeUnknown);
+                    let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
+                    return;
                 }
                 let text = self
                     .assistant
@@ -1203,14 +1338,20 @@ impl Turn {
                     .map(|item| item.text)
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                return Some(AdapterEvent::Finished {
+                let _ = outgoing.send(AdapterEvent::Finished {
                     turn_id: self.id.clone(),
                     text,
                     status,
                 });
             }
         }
-        None
+    }
+
+    fn close_approval(&mut self, outgoing: &SyncSender<AdapterEvent>) {
+        if let Some(approval) = self.approval.take() {
+            let status = approval.timeout_outcome();
+            let _ = outgoing.send(approval.resolved(&self.id, status));
+        }
     }
 
     fn append(&mut self, id: String, text: String, final_text: bool) {
@@ -1260,10 +1401,8 @@ impl Turn {
 }
 
 fn forward(thread: &str, turn: &mut Turn, message: Value, outgoing: &SyncSender<AdapterEvent>) {
-    if let Some(event) = TurnEvent::read(thread, &message)
-        && let Some(event) = turn.apply(event)
-    {
-        let _ = outgoing.send(event);
+    if let Some(event) = TurnEvent::read(thread, &message) {
+        turn.apply(event, outgoing);
     }
 }
 
@@ -1322,9 +1461,15 @@ mod tests {
 
         let (commands, incoming) = mpsc::sync_channel(1);
         let (outgoing, events) = mpsc::sync_channel(1);
+        let verified_app = app_process.clone();
         let adapter = thread::spawn(move || {
             wait_for_stop(
-                OwnedProcesses { app, terminal, tui },
+                OwnedProcesses {
+                    app: Some(app),
+                    verified_app,
+                    terminal,
+                    tui: Some(tui),
+                },
                 true,
                 incoming,
                 &outgoing,

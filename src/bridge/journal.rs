@@ -1,6 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -48,6 +49,7 @@ pub enum Stage {
     Stopping,
     Stopped,
     Disconnected,
+    Revoked,
     ReconnectRequired,
 }
 
@@ -74,11 +76,30 @@ pub struct PendingCommand {
     pub harness_turn_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedOutcome {
+    Accepted,
+    Completed,
+    Busy,
+    OutcomeUnknown,
+    Disconnected,
+    Revoked,
+    ContinueInTerminal,
+    Stopped,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PendingApproval {
     pub request_id: String,
+    #[serde(default)]
+    pub request_fingerprint: String,
     pub turn_id: String,
     pub revision: u64,
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub decision_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -99,9 +120,15 @@ pub struct SessionRecord {
     pub source: Option<Source>,
     pub terminal: Option<TerminalTarget>,
     pub last_confirmed_position: u64,
+    #[serde(default)]
+    pub last_emitted_position: u64,
     pub pending: Option<PendingCommand>,
     pub pending_approval: Option<PendingApproval>,
+    #[serde(default)]
+    pub stop_command_id: Option<String>,
     pub completed_command_ids: Vec<String>,
+    #[serde(default)]
+    pub command_outcomes: BTreeMap<String, RecordedOutcome>,
     pub reason: Option<String>,
 }
 

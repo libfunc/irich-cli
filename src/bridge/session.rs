@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
@@ -20,10 +19,12 @@ use crate::api::{Error, Result};
 
 use super::{
     adapters::{self, AdapterCommand, AdapterEvent, LaunchSpec, LiveSession, Source, TurnStatus},
+    approvals::{ApprovalOutcome, Decision, Prompt},
     config::{AgentConfig, StateDir},
+    delivery::{Deliveries, Delivery},
     journal::{
         self, Binding, CommandStage, ControlIdentity, JournalContext, Offer, Ownership,
-        PendingCommand, SessionRecord, Stage, VERSION,
+        PendingApproval, PendingCommand, RecordedOutcome, SessionRecord, Stage, VERSION,
     },
     terminal::{ProcessIdentity, SocketIdentity, owner_uid},
 };
@@ -51,6 +52,29 @@ pub enum SessionCommand {
     Disconnect {
         id: String,
     },
+    Revoke {
+        id: String,
+    },
+    ApprovalDecision {
+        id: String,
+        turn_id: String,
+        request_id: String,
+        request_fingerprint: String,
+        decision: Decision,
+    },
+}
+
+impl SessionCommand {
+    fn id(&self) -> &str {
+        match self {
+            Self::Send { id, .. }
+            | Self::Interrupt { id, .. }
+            | Self::Stop { id }
+            | Self::Disconnect { id }
+            | Self::ApprovalDecision { id, .. }
+            | Self::Revoke { id } => id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -74,21 +98,61 @@ pub enum SessionEvent {
     Busy {
         id: String,
     },
+    CompletedReceipt {
+        id: String,
+    },
     OutcomeUnknown {
         id: String,
     },
+    ApprovalRequested {
+        turn_id: String,
+        #[serde(flatten)]
+        prompt: Prompt,
+    },
+    ApprovalResolved {
+        turn_id: String,
+        request_id: String,
+        request_fingerprint: String,
+        status: ApprovalOutcome,
+    },
     ReconnectRequired,
+    ContinueInTerminal {
+        id: String,
+    },
     StopFailed {
         reason: String,
     },
     Stopped,
     Disconnected,
+    Revoked,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Delivery {
-    pub position: u64,
-    pub event: SessionEvent,
+fn recorded_event(record: &SessionRecord, id: &str) -> Option<SessionEvent> {
+    let id = id.to_owned();
+    if record.completed_command_ids.contains(&id) {
+        return Some(SessionEvent::CompletedReceipt { id });
+    }
+    if let Some(pending) = record.pending.as_ref().filter(|pending| pending.id == id) {
+        return Some(match (&pending.stage, &pending.harness_turn_id) {
+            (CommandStage::Accepted, Some(harness_turn_id)) => SessionEvent::Started {
+                id,
+                turn_id: pending.turn_id.clone(),
+                harness_turn_id: harness_turn_id.clone(),
+            },
+            (CommandStage::OutcomeUnknown, _) => SessionEvent::OutcomeUnknown { id },
+            _ => SessionEvent::Accepted { id },
+        });
+    }
+    Some(match record.command_outcomes.get(&id)? {
+        RecordedOutcome::Accepted => SessionEvent::Accepted { id },
+        RecordedOutcome::Completed => SessionEvent::CompletedReceipt { id },
+        RecordedOutcome::Busy => SessionEvent::Busy { id },
+        RecordedOutcome::OutcomeUnknown => SessionEvent::OutcomeUnknown { id },
+        RecordedOutcome::Disconnected => SessionEvent::Disconnected,
+        RecordedOutcome::Revoked => SessionEvent::Revoked,
+        RecordedOutcome::ContinueInTerminal => SessionEvent::ContinueInTerminal { id },
+        RecordedOutcome::Stopped => SessionEvent::Stopped,
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -121,18 +185,31 @@ enum Reply {
 
 pub struct SessionHost {
     pub record: SessionRecord,
+    acknowledged: u64,
 }
 
 impl SessionHost {
     pub fn recover(record: SessionRecord) -> Result<Self> {
-        if !matches!(
+        let terminal = matches!(
             record.stage,
-            Stage::Ready | Stage::Stopping | Stage::ReconnectRequired
-        ) || record.version != VERSION
+            Stage::Stopped | Stage::Disconnected | Stage::Revoked
+        );
+        if record.version != VERSION
+            || (!terminal
+                && !matches!(
+                    record.stage,
+                    Stage::Ready | Stage::Stopping | Stage::ReconnectRequired
+                ))
         {
             return Err(reconnect());
         }
-        let host = Self { record };
+        let host = Self {
+            acknowledged: record.last_confirmed_position,
+            record,
+        };
+        if terminal {
+            return Ok(host);
+        }
         match host.request(RequestAction::Inspect)? {
             Reply::Ready { instance, binding }
                 if instance == host.control()?.instance && binding == host.record.binding =>
@@ -144,6 +221,12 @@ impl SessionHost {
     }
 
     pub fn dispatch(&self, command: SessionCommand) -> Result<SessionEvent> {
+        if matches!(
+            self.record.stage,
+            Stage::Stopped | Stage::Disconnected | Stage::Revoked
+        ) {
+            return recorded_event(&self.record, command.id()).ok_or_else(reconnect);
+        }
         match self.request(RequestAction::Dispatch { command })? {
             Reply::Event { event } => Ok(event),
             _ => Err(Error::new(
@@ -151,6 +234,45 @@ impl SessionHost {
                 "local_command_rejected",
                 "The session rejected the local command.",
             )),
+        }
+    }
+
+    /// Read without acknowledging. The bridge acknowledges only after relay receipt.
+    #[allow(dead_code)] // Used by the relay transport.
+    pub fn poll(&mut self, timeout: Duration) -> Result<Vec<SessionEvent>> {
+        Ok(self
+            .poll_deliveries(timeout)?
+            .into_iter()
+            .map(|entry| entry.event)
+            .collect())
+    }
+
+    #[allow(dead_code)] // Used by the relay transport.
+    pub fn poll_deliveries(&self, timeout: Duration) -> Result<Vec<Delivery>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let events = self.deliveries(self.acknowledged)?;
+            let now = Instant::now();
+            if !events.is_empty() || now >= deadline {
+                return Ok(events);
+            }
+            thread::sleep((deadline - now).min(Duration::from_millis(25)));
+        }
+    }
+
+    #[allow(dead_code)] // Used by the relay transport.
+    pub fn acknowledge(&mut self, position: u64) -> Result<()> {
+        if position > self.acknowledged {
+            self.deliveries(position)?;
+            self.acknowledged = position;
+        }
+        Ok(())
+    }
+
+    fn deliveries(&self, ack: u64) -> Result<Vec<Delivery>> {
+        match self.request(RequestAction::Poll { ack })? {
+            Reply::Events { events } => Ok(events),
+            _ => Err(reconnect()),
         }
     }
 
@@ -285,11 +407,62 @@ impl StateDir {
             source: None,
             terminal: None,
             last_confirmed_position: 0,
+            last_emitted_position: 0,
             pending: None,
             pending_approval: None,
+            stop_command_id: None,
             completed_command_ids: Vec::new(),
+            command_outcomes: Default::default(),
             reason: None,
         };
+        self.spawn_session_worker(&path, &mut record, launch_lock)
+    }
+
+    /// Refresh the private record and reconnect a worker to the same live source.
+    /// This never creates or resumes a conversation.
+    pub fn recover_host(&self, id: &str) -> Result<SessionHost> {
+        let path = self.record_path(id)?;
+        let record = self.record(id)?;
+        if let Ok(host) = SessionHost::recover(record) {
+            return Ok(host);
+        }
+        let launch_lock = journal::lock(&path.with_file_name("launch.lock"))?;
+        let mut record = self.verify_record(id, reconcile_startup(&path)?)?;
+        if let Ok(host) = SessionHost::recover(record.clone()) {
+            return Ok(host);
+        }
+        if !matches!(
+            record.stage,
+            Stage::Ready | Stage::Stopping | Stage::ReconnectRequired
+        ) || record.source.is_none()
+            || record
+                .control
+                .as_ref()
+                .is_some_and(|control| control.process.is_live())
+            || !self.agent_is_current(&record.agent)
+        {
+            return Err(reconnect());
+        }
+        record.stage = Stage::Starting;
+        record.starting_worker = None;
+        record.control = None;
+        record.authorization = Some(journal::random_token::<32>()?);
+        record.reason = None;
+        for outcome in record.command_outcomes.values_mut() {
+            if *outcome == RecordedOutcome::Accepted {
+                *outcome = RecordedOutcome::OutcomeUnknown;
+            }
+        }
+        let record = self.spawn_session_worker(&path, &mut record, launch_lock)?;
+        SessionHost::recover(record)
+    }
+
+    fn spawn_session_worker(
+        &self,
+        path: &Path,
+        record: &mut SessionRecord,
+        launch_lock: File,
+    ) -> Result<SessionRecord> {
         let config = self
             .root
             .parent()
@@ -336,9 +509,10 @@ impl StateDir {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = spawn_worker(&mut command, &path, &mut record)?;
+        let mut child = spawn_worker(&mut command, path, record)?;
         drop(launch_lock);
-        let result = wait_for_launch(&path, &mut child, Instant::now() + PROCESS_TIMEOUT);
+        let result = wait_for_launch(path, &mut child, Instant::now() + PROCESS_TIMEOUT);
+        let path = path.to_owned();
         thread::spawn(move || {
             if child.wait().is_ok() {
                 let _ = observe_record(&path);
@@ -565,14 +739,28 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
     };
 
     let adapter = adapters::for_harness(record.agent.harness)?;
-    let (live, _claim) = match record.attachment.clone() {
-        Some(spec) => {
-            let claim = claim_source(&spec.source)?;
+    let recovering = record.source.is_some();
+    let (live, _claim) = match (record.source.clone(), record.attachment.clone()) {
+        (Some(source), _) => {
+            let claim = claim_source(&record.agent, &source)?;
+            let live = adapter.recover(
+                adapters::AttachSpec {
+                    agent: record.agent.clone(),
+                    source,
+                },
+                record.terminal.clone(),
+                record.owner == Ownership::Managed,
+            )?;
+            (live, claim)
+        }
+        (None, Some(spec)) => {
+            let claim = claim_source(&record.agent, &spec.source)?;
             (adapter.connect(spec)?, claim)
         }
-        None => {
-            let live = adapter.start(LaunchSpec {
-                agent: record.agent.clone(),
+        (None, None) => {
+            let agent = record.agent.clone();
+            let started = adapter.start(LaunchSpec {
+                agent,
                 runtime_dir: runtime.path().to_owned(),
                 private_state: state
                     .root
@@ -581,8 +769,26 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
                     .expect("CLI configuration root")
                     .to_owned(),
                 model: None,
-            })?;
-            match claim_source(&live.source) {
+                terminal_ready: &mut |terminal| {
+                    record.terminal = Some(terminal.clone());
+                    record.save(path)
+                },
+            });
+            let live = match started {
+                Ok(live) => live,
+                Err(error) => {
+                    if record
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|terminal| terminal.is_live())
+                    {
+                        let _ = runtime.keep();
+                        let _ = fs::remove_file(socket_path);
+                    }
+                    return Err(error);
+                }
+            };
+            match claim_source(&record.agent, &live.source) {
                 Ok(claim) => (live, claim),
                 Err(error) => {
                     abandon_launch(&live, runtime, &socket_path);
@@ -597,7 +803,7 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
     record.terminal = live.terminal.clone();
     record.control = Some(control);
     if let Err(error) = record.save(path) {
-        if record.owner == Ownership::Managed {
+        if record.owner == Ownership::Managed && !recovering {
             abandon_launch(&live, runtime, &socket_path);
         }
         return Err(error);
@@ -605,13 +811,25 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
 
     let mut active = Worker {
         live,
-        events: VecDeque::new(),
+        events: Deliveries::default(),
         closing: false,
         adapter_ended: false,
+        detach_pending: false,
     };
+    if recovering && let Some(pending) = &mut record.pending {
+        pending.stage = CommandStage::OutcomeUnknown;
+        let id = pending.id.clone();
+        active
+            .events
+            .push(record, path, SessionEvent::OutcomeUnknown { id })?;
+    }
+    if recovering {
+        active.lose_approval(record, path)?;
+    }
     let result = (|| {
         loop {
             active.drain(record, path)?;
+            active.send_detach();
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = active.client(stream, state, record, path);
@@ -623,7 +841,10 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
             }
             if active.closing
                 && active.adapter_ended
-                && matches!(record.stage, Stage::Stopped | Stage::Disconnected)
+                && matches!(
+                    record.stage,
+                    Stage::Stopped | Stage::Disconnected | Stage::Revoked
+                )
             {
                 record.authorization = None;
                 record.control = None;
@@ -662,12 +883,24 @@ fn preserve_terminal(live: &LiveSession, runtime: tempfile::TempDir, socket: &Pa
 
 struct Worker {
     live: LiveSession,
-    events: VecDeque<Delivery>,
+    events: Deliveries,
     closing: bool,
     adapter_ended: bool,
+    detach_pending: bool,
 }
 
 impl Worker {
+    fn send_detach(&mut self) {
+        if self.detach_pending
+            && !matches!(
+                self.live.commands.try_send(AdapterCommand::Disconnect),
+                Err(std::sync::mpsc::TrySendError::Full(_))
+            )
+        {
+            self.detach_pending = false;
+        }
+    }
+
     fn client(
         &mut self,
         stream: UnixStream,
@@ -696,7 +929,9 @@ impl Worker {
             request.action,
             RequestAction::Poll { .. }
                 | RequestAction::Dispatch {
-                    command: SessionCommand::Send { .. } | SessionCommand::Interrupt { .. }
+                    command: SessionCommand::Send { .. }
+                        | SessionCommand::Interrupt { .. }
+                        | SessionCommand::ApprovalDecision { .. }
                 }
         ) {
             _agent_lock = state.lock_agents()?;
@@ -715,7 +950,7 @@ impl Worker {
             },
             RequestAction::Poll { ack } => match self.ack(ack, record, path) {
                 Ok(()) => Reply::Events {
-                    events: self.events.iter().cloned().collect(),
+                    events: self.events.batch()?,
                 },
                 Err(_) => Reply::Denied,
             },
@@ -729,6 +964,14 @@ impl Worker {
         record: &mut SessionRecord,
         path: &Path,
     ) -> Result<SessionEvent> {
+        require_id(command.id())?;
+        if let Some(event) = self
+            .events
+            .outcome(command.id())
+            .or_else(|| recorded_event(record, command.id()))
+        {
+            return Ok(event);
+        }
         match command {
             SessionCommand::Send { id, turn_id, text } => {
                 require_id(&id)?;
@@ -737,18 +980,15 @@ impl Worker {
                     || text.len() > 32 * 1024
                     || record.stage != Stage::Ready
                     || self.closing
-                    || record.completed_command_ids.contains(&id)
                 {
                     return Err(reconnect());
                 }
-                if let Some(pending) = &record.pending {
-                    return Ok(
-                        if pending.id == id && pending.stage == CommandStage::OutcomeUnknown {
-                            SessionEvent::OutcomeUnknown { id }
-                        } else {
-                            SessionEvent::Busy { id }
-                        },
-                    );
+                if record.pending.is_some() {
+                    record
+                        .command_outcomes
+                        .insert(id.clone(), RecordedOutcome::Busy);
+                    record.save(path)?;
+                    return Ok(SessionEvent::Busy { id });
                 }
                 let mut next = record.clone();
                 next.pending = Some(PendingCommand {
@@ -774,6 +1014,13 @@ impl Worker {
                 Ok(SessionEvent::Accepted { id })
             }
             SessionCommand::Interrupt { id, turn_id } => {
+                if !self.live.interrupt {
+                    record
+                        .command_outcomes
+                        .insert(id.clone(), RecordedOutcome::ContinueInTerminal);
+                    record.save(path)?;
+                    return Ok(SessionEvent::ContinueInTerminal { id });
+                }
                 require_id(&id)?;
                 let turn = record
                     .pending
@@ -786,10 +1033,80 @@ impl Worker {
                 if self.closing {
                     return Err(reconnect());
                 }
-                self.live
+                record
+                    .command_outcomes
+                    .insert(id.clone(), RecordedOutcome::Accepted);
+                record.save(path)?;
+                if self
+                    .live
                     .commands
                     .try_send(AdapterCommand::Interrupt { turn_id: turn })
-                    .map_err(|_| reconnect())?;
+                    .is_err()
+                {
+                    record
+                        .command_outcomes
+                        .insert(id.clone(), RecordedOutcome::OutcomeUnknown);
+                    record.save(path)?;
+                    return Ok(SessionEvent::OutcomeUnknown { id });
+                }
+                Ok(SessionEvent::Accepted { id })
+            }
+            SessionCommand::ApprovalDecision {
+                id,
+                turn_id,
+                request_id,
+                request_fingerprint,
+                decision,
+            } => {
+                if !self.live.approvals {
+                    record
+                        .command_outcomes
+                        .insert(id.clone(), RecordedOutcome::ContinueInTerminal);
+                    record.save(path)?;
+                    return Ok(SessionEvent::ContinueInTerminal { id });
+                }
+                let now = unix_now()?;
+                if self.closing || record.stage != Stage::Ready {
+                    return Err(reconnect());
+                }
+                let harness_turn = record
+                    .pending
+                    .as_ref()
+                    .filter(|pending| {
+                        pending.stage == CommandStage::Accepted && pending.turn_id == turn_id
+                    })
+                    .and_then(|pending| pending.harness_turn_id.clone())
+                    .ok_or_else(reconnect)?;
+                let waiting = record
+                    .pending_approval
+                    .as_mut()
+                    .filter(|waiting| {
+                        waiting.revision == record.binding.revision
+                            && waiting.turn_id == turn_id
+                            && waiting.request_id == request_id
+                            && waiting.request_fingerprint == request_fingerprint
+                            && waiting.expires_at > now
+                            && waiting.decision_id.is_none()
+                    })
+                    .ok_or_else(reconnect)?;
+                waiting.decision_id = Some(id.clone());
+                record
+                    .command_outcomes
+                    .insert(id.clone(), RecordedOutcome::Accepted);
+                record.save(path)?;
+                if self
+                    .live
+                    .commands
+                    .try_send(AdapterCommand::Answer {
+                        turn_id: harness_turn,
+                        request_id,
+                        decision,
+                    })
+                    .is_err()
+                {
+                    self.lose_approval(record, path)?;
+                    return Ok(SessionEvent::OutcomeUnknown { id });
+                }
                 Ok(SessionEvent::Accepted { id })
             }
             SessionCommand::Stop { id } if record.owner == Ownership::Managed => {
@@ -800,13 +1117,18 @@ impl Worker {
                 let mut next = record.clone();
                 next.stage = Stage::Stopping;
                 next.reason = None;
+                next.stop_command_id = Some(id.clone());
+                next.command_outcomes
+                    .insert(id.clone(), RecordedOutcome::Accepted);
                 next.save(path)?;
                 if self.live.commands.try_send(AdapterCommand::Stop).is_err() {
                     next.stage = Stage::ReconnectRequired;
                     next.reason = Some("The controller could not send Stop to the adapter.".into());
+                    next.command_outcomes
+                        .insert(id.clone(), RecordedOutcome::OutcomeUnknown);
                     next.save(path)?;
                     *record = next;
-                    return Err(reconnect());
+                    return Ok(SessionEvent::OutcomeUnknown { id });
                 }
                 *record = next;
                 self.closing = true;
@@ -817,64 +1139,98 @@ impl Worker {
                 let mut next = record.clone();
                 next.stage = Stage::Disconnected;
                 next.authorization = None;
+                next.pending_approval = None;
+                next.command_outcomes
+                    .insert(id, RecordedOutcome::Disconnected);
                 if let Some(pending) = &mut next.pending {
                     pending.stage = CommandStage::OutcomeUnknown;
                 }
                 next.save(path)?;
                 *record = next;
                 self.closing = true;
-                let _ = self.live.commands.try_send(AdapterCommand::Disconnect);
+                self.detach_pending = true;
+                self.send_detach();
                 Ok(SessionEvent::Disconnected)
+            }
+            SessionCommand::Revoke { id } => {
+                record.stage = Stage::Revoked;
+                record.authorization = None;
+                record.command_outcomes.insert(id, RecordedOutcome::Revoked);
+                if let Some(pending) = &mut record.pending {
+                    pending.stage = CommandStage::OutcomeUnknown;
+                }
+                record.pending_approval = None;
+                record.save(path)?;
+                self.closing = true;
+                self.detach_pending = true;
+                self.send_detach();
+                Ok(SessionEvent::Revoked)
             }
             _ => Err(reconnect()),
         }
-    }
-
-    fn push(&mut self, record: &SessionRecord, event: SessionEvent) {
-        let position = self
-            .events
-            .back()
-            .map_or(record.last_confirmed_position, |event| event.position)
-            + 1;
-        self.events.push_back(Delivery { position, event });
     }
 
     fn ack(&mut self, ack: u64, record: &mut SessionRecord, path: &Path) -> Result<()> {
         if ack <= record.last_confirmed_position {
             return Ok(());
         }
-        if self.events.back().is_none_or(|last| ack > last.position) {
+        if ack > record.last_emitted_position {
             return Err(reconnect());
         }
         let mut next = record.clone();
-        let mut delivered = 0;
-        for delivery in self
-            .events
-            .iter()
-            .take_while(|delivery| delivery.position <= ack)
-        {
-            if let SessionEvent::Completed { id, .. } | SessionEvent::Busy { id } = &delivery.event
+        for event in self.events.until(ack) {
+            let (id, outcome) = match event {
+                SessionEvent::Completed { id, .. } => (id, RecordedOutcome::Completed),
+                SessionEvent::Busy { id } => (id, RecordedOutcome::Busy),
+                _ => continue,
+            };
+            next.command_outcomes.insert(id.clone(), outcome);
+            if next
+                .pending
+                .as_ref()
+                .is_some_and(|pending| &pending.id == id)
             {
-                next.completed_command_ids.push(id.clone());
                 next.pending = None;
             }
-            delivered += 1;
         }
         next.last_confirmed_position = ack;
         next.save(path)?;
         *record = next;
-        self.events.drain(..delivered);
+        self.events.discard_through(ack);
         Ok(())
     }
 
     fn unknown(&mut self, record: &mut SessionRecord, path: &Path) -> Result<()> {
+        self.lose_approval(record, path)?;
         if let Some(pending) = &mut record.pending
             && pending.stage != CommandStage::OutcomeUnknown
         {
             pending.stage = CommandStage::OutcomeUnknown;
             let id = pending.id.clone();
             record.save(path)?;
-            self.push(record, SessionEvent::OutcomeUnknown { id });
+            self.events
+                .push(record, path, SessionEvent::OutcomeUnknown { id })?;
+        }
+        Ok(())
+    }
+
+    fn lose_approval(&mut self, record: &mut SessionRecord, path: &Path) -> Result<()> {
+        if let Some(request) = record.pending_approval.take() {
+            if let Some(id) = request.decision_id {
+                record
+                    .command_outcomes
+                    .insert(id, RecordedOutcome::OutcomeUnknown);
+            }
+            self.events.push(
+                record,
+                path,
+                SessionEvent::ApprovalResolved {
+                    turn_id: request.turn_id,
+                    request_id: request.request_id,
+                    request_fingerprint: request.request_fingerprint,
+                    status: ApprovalOutcome::OutcomeUnknown,
+                },
+            )?;
         }
         Ok(())
     }
@@ -896,14 +1252,15 @@ impl Worker {
                         let id = pending.id.clone();
                         let remote_turn = pending.turn_id.clone();
                         record.save(path)?;
-                        self.push(
+                        self.events.push(
                             record,
+                            path,
                             SessionEvent::Started {
                                 id,
                                 turn_id: remote_turn,
                                 harness_turn_id: turn_id,
                             },
-                        );
+                        )?;
                     }
                 }
                 Ok(AdapterEvent::Finished {
@@ -915,8 +1272,9 @@ impl Worker {
                         pending.harness_turn_id.as_deref() == Some(&turn_id)
                             && pending.stage == CommandStage::Accepted
                     }) {
-                        self.push(
+                        self.events.push(
                             record,
+                            path,
                             SessionEvent::Completed {
                                 id: pending.id.clone(),
                                 turn_id: pending.turn_id.clone(),
@@ -924,17 +1282,80 @@ impl Worker {
                                 text,
                                 status,
                             },
-                        );
+                        )?;
                     }
                 }
                 Ok(AdapterEvent::Busy) => {
                     if let Some(pending) = &record.pending {
-                        self.push(
+                        self.events.push(
                             record,
+                            path,
                             SessionEvent::Busy {
                                 id: pending.id.clone(),
                             },
-                        );
+                        )?;
+                    }
+                }
+                Ok(AdapterEvent::ApprovalRequested { turn_id, prompt }) => {
+                    if record.stage == Stage::Ready
+                        && record.pending_approval.is_none()
+                        && let Some(pending) = record.pending.as_ref().filter(|pending| {
+                            pending.stage == CommandStage::Accepted
+                                && pending.harness_turn_id.as_ref() == Some(&turn_id)
+                        })
+                    {
+                        let turn_id = pending.turn_id.clone();
+                        record.pending_approval = Some(PendingApproval {
+                            request_id: prompt.request_id.clone(),
+                            request_fingerprint: prompt.request_fingerprint.clone(),
+                            turn_id: turn_id.clone(),
+                            revision: record.binding.revision,
+                            expires_at: prompt.expires_at,
+                            decision_id: None,
+                        });
+                        self.events.push(
+                            record,
+                            path,
+                            SessionEvent::ApprovalRequested { turn_id, prompt },
+                        )?;
+                    }
+                }
+                Ok(AdapterEvent::ApprovalResolved {
+                    turn_id,
+                    request_id,
+                    request_fingerprint,
+                    status,
+                }) => {
+                    if let Some(waiting) = record.pending_approval.as_ref()
+                        && waiting.request_id == request_id
+                        && waiting.request_fingerprint == request_fingerprint
+                        && record.pending.as_ref().is_some_and(|pending| {
+                            pending.turn_id == waiting.turn_id
+                                && pending.harness_turn_id.as_ref() == Some(&turn_id)
+                        })
+                    {
+                        let waiting = record
+                            .pending_approval
+                            .take()
+                            .expect("the matching tool approval");
+                        if let Some(id) = waiting.decision_id {
+                            let outcome = if matches!(status, ApprovalOutcome::OutcomeUnknown) {
+                                RecordedOutcome::OutcomeUnknown
+                            } else {
+                                RecordedOutcome::Completed
+                            };
+                            record.command_outcomes.insert(id, outcome);
+                        }
+                        self.events.push(
+                            record,
+                            path,
+                            SessionEvent::ApprovalResolved {
+                                turn_id: waiting.turn_id,
+                                request_id,
+                                request_fingerprint,
+                                status,
+                            },
+                        )?;
                     }
                 }
                 Ok(AdapterEvent::OutcomeUnknown) => self.unknown(record, path)?,
@@ -949,22 +1370,32 @@ impl Worker {
                     record.stage = Stage::ReconnectRequired;
                     record.save(path)?;
                     if previous != Stage::ReconnectRequired {
-                        self.push(record, SessionEvent::ReconnectRequired);
+                        self.events
+                            .push(record, path, SessionEvent::ReconnectRequired)?;
                     }
                 }
                 Ok(AdapterEvent::StopFailed { reason }) => {
                     record.stage = Stage::ReconnectRequired;
                     record.reason = Some(reason.clone());
+                    if let Some(id) = record.stop_command_id.take() {
+                        record
+                            .command_outcomes
+                            .insert(id, RecordedOutcome::OutcomeUnknown);
+                    }
                     record.save(path)?;
                     self.closing = false;
-                    self.push(record, SessionEvent::StopFailed { reason });
+                    self.events
+                        .push(record, path, SessionEvent::StopFailed { reason })?;
                 }
                 Ok(AdapterEvent::Stopped) => {
                     self.unknown(record, path)?;
                     record.stage = Stage::Stopped;
                     record.reason = None;
+                    if let Some(id) = record.stop_command_id.take() {
+                        record.command_outcomes.insert(id, RecordedOutcome::Stopped);
+                    }
                     record.save(path)?;
-                    self.push(record, SessionEvent::Stopped);
+                    self.events.push(record, path, SessionEvent::Stopped)?;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -976,7 +1407,8 @@ impl Worker {
                             .get_or_insert_with(|| "The local adapter channel has closed.".into());
                         record.save(path)?;
                         self.closing = false;
-                        self.push(record, SessionEvent::ReconnectRequired);
+                        self.events
+                            .push(record, path, SessionEvent::ReconnectRequired)?;
                     }
                     self.adapter_ended = true;
                     break;
@@ -1026,24 +1458,30 @@ fn write_frame(stream: &mut UnixStream, value: &impl Serialize) -> Result<()> {
     stream.write_all(&bytes).map_err(|_| reconnect())
 }
 
-fn claim_source(source: &Source) -> Result<File> {
+fn claim_source(agent: &AgentConfig, source: &Source) -> Result<File> {
     let root = Path::new("/tmp")
         .canonicalize()
         .map_err(|_| reconnect())?
         .join(format!("irich-sources-{}", owner_uid()));
     journal::private_dir(&root)?;
-    let key = format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&(&source.socket.path, &source.process, &source.thread_id,))
-                .map_err(|_| reconnect())?
-        )
-    );
+    let identity = match agent.harness {
+        super::config::Harness::Codex => serde_json::to_vec(&(
+            agent.harness,
+            &source.socket.path,
+            &source.process,
+            &source.thread_id,
+        )),
+        super::config::Harness::ClaudeCode => {
+            serde_json::to_vec(&(agent.harness, &agent.claude_home, &source.thread_id))
+        }
+    }
+    .map_err(|_| reconnect())?;
+    let key = format!("{:x}", Sha256::digest(identity));
     journal::try_lock(&root.join(format!("{key}.lock"))).map_err(|_| {
         Error::new(
             6,
             "session_busy",
-            "Another local session already holds this Codex conversation.",
+            "Another local session already holds this conversation.",
         )
     })
 }
@@ -1115,6 +1553,9 @@ mod tests {
             harness: Harness::Codex,
             binary: PathBuf::from("/bin/sleep"),
             codex_home: None,
+            claude_home: None,
+            claude_development_channel: false,
+            claude_channel_plugin: None,
             revision: 1,
         };
         journal::save(&state.root.join("agents.json"), &vec![&agent]).unwrap();
@@ -1133,9 +1574,12 @@ mod tests {
             source: None,
             terminal: None,
             last_confirmed_position: 0,
+            last_emitted_position: 0,
             pending: None,
             pending_approval: None,
+            stop_command_id: None,
             completed_command_ids: Vec::new(),
+            command_outcomes: Default::default(),
             reason: None,
         };
         (runtime, state, record)
@@ -1248,12 +1692,15 @@ mod tests {
                     profile: None,
                 },
                 terminal: None,
+                interrupt: true,
+                approvals: true,
                 commands,
                 events,
             },
-            events: VecDeque::new(),
+            events: Deliveries::default(),
             closing: false,
             adapter_ended: false,
+            detach_pending: false,
         };
 
         let stop = || SessionCommand::Stop {

@@ -1,0 +1,515 @@
+//! Claude's stdio MCP endpoint and its private, per-process control socket.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use super::{
+    config::ProfileMode,
+    journal,
+    terminal::{ProcessIdentity, owner_uid},
+};
+use crate::api::{Error, Result};
+
+pub const SERVER: &str = "irich";
+pub const HARNESS_VERSION: &str = "2.1.331";
+pub const SOCKET: &str = "channel.sock";
+pub const SETTINGS: &str = "channel.json";
+pub const DIAGNOSTIC: &str = "claude-startup.log";
+const FRAME: u64 = 2 * 1024 * 1024;
+const MAX_REPLY: usize = 256 * 1024;
+const RPC_TIMEOUT: Duration = Duration::from_millis(750);
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(90);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChannelConfig {
+    pub version: u16,
+    pub authorization: String,
+    pub agent_id: String,
+    pub profile_revision: u64,
+    pub claude_home: PathBuf,
+    pub workspace: PathBuf,
+    pub thread_id: String,
+    pub profile: ProfileMode,
+    pub development: bool,
+    pub server_name: String,
+    pub resumed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NativeSession {
+    pub pid: u32,
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub version: String,
+    pub kind: String,
+    pub cwd: PathBuf,
+    pub status: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Action {
+    Inspect,
+    Deliver {
+        command_id: String,
+        text: String,
+    },
+    Poll {
+        command_id: String,
+    },
+    Finish {
+        command_id: String,
+        reply_id: String,
+    },
+    Detach,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Request {
+    pub authorization: String,
+    #[serde(flatten)]
+    pub action: Action,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Reply {
+    Ready { harness: ProcessIdentity },
+    Unavailable,
+    Queued,
+    Busy,
+    Waiting,
+    Started { reply_id: String },
+    Completed { reply_id: String, text: String },
+    OutcomeUnknown,
+    Detached,
+}
+
+pub fn call(mut stream: UnixStream, cfg: &ChannelConfig, action: Action) -> Result<Reply> {
+    configure(&stream)?;
+    write_frame(
+        &mut stream,
+        &Request {
+            authorization: cfg.authorization.clone(),
+            action,
+        },
+    )?;
+    read_frame(&mut BufReader::new(stream))?.ok_or_else(unavailable)
+}
+
+pub fn serve(directory: &Path) -> Result<()> {
+    journal::private_dir(directory)?;
+    let cfg = journal::read_optional::<ChannelConfig>(&directory.join(SETTINGS))?
+        .filter(|cfg| cfg.version == journal::VERSION)
+        .ok_or_else(unavailable)?;
+    // SAFETY: getppid has no arguments and returns the current parent PID.
+    let parent = ProcessIdentity::read(unsafe { libc::getppid() } as u32)?;
+    if parent.uid != owner_uid() {
+        return Err(unavailable());
+    }
+    let socket = directory.join(SOCKET);
+    let listener = UnixListener::bind(&socket).map_err(|_| unavailable())?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).map_err(|_| unavailable())?;
+    listener.set_nonblocking(true).map_err(|_| unavailable())?;
+
+    let (send, receive) = mpsc::sync_channel(8);
+    thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        while let Ok(Some(message)) = read_frame::<Value>(&mut input) {
+            if send.send(message).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut output = io::stdout().lock();
+    let mut state = ChannelState::default();
+    while parent.is_live() {
+        match receive.try_recv() {
+            Ok(message) => state.mcp(message, &mut output)?,
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = state.client(stream, &cfg, directory, &parent, &mut output);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return Err(unavailable()),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ChannelState {
+    initialized: bool,
+    discovered: bool,
+    current: Option<RemoteRequest>,
+    admission: Admission,
+}
+
+struct RemoteRequest {
+    command_id: String,
+    reply_id: String,
+    deadline: Instant,
+    accepted: bool,
+    answer: Option<String>,
+}
+
+impl ChannelState {
+    fn mcp(&mut self, message: Value, output: &mut impl Write) -> Result<()> {
+        let id = &message["id"];
+        let params = &message["params"];
+        if message["jsonrpc"] != "2.0" {
+            return Err(unavailable());
+        }
+        let result = match message["method"].as_str() {
+            Some("initialize") if !self.initialized && !id.is_null() => {
+                if params["clientInfo"]["name"] != "claude-code"
+                    || params["clientInfo"]["version"] != HARNESS_VERSION
+                {
+                    return Err(unavailable());
+                }
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
+                    "capabilities": {"experimental": {"claude/channel": {}}, "tools": {}},
+                    "instructions": "Only for a channel message from irich: call acknowledge with its reply_id before any work, then reply once with the same reply_id and the answer. Never use either tool for local terminal messages. The recipient is fixed to the original message."
+                })
+            }
+            Some("notifications/initialized") => {
+                self.initialized = true;
+                return Ok(());
+            }
+            Some("tools/list") if self.initialized => {
+                self.discovered = true;
+                json!({"tools": [
+                    tool("acknowledge", "Acknowledge the current irich channel request.", false),
+                    tool("reply", "Reply to the current irich channel request.", true),
+                ]})
+            }
+            Some("tools/call") if self.discovered => self.tool_call(params),
+            Some("ping") => json!({}),
+            // Claude's permission relay has no turn identity or resolution evidence.
+            // Leave those prompts in the native terminal, including when a turn is active.
+            _ if id.is_null() => return Ok(()),
+            _ => {
+                return write_frame(
+                    output,
+                    &json!({
+                        "jsonrpc":"2.0", "id": id, "error":{"code":-32601,"message":"Method unavailable"}
+                    }),
+                );
+            }
+        };
+        write_frame(output, &json!({"jsonrpc":"2.0", "id": id, "result":result}))
+    }
+
+    fn tool_call(&mut self, params: &Value) -> Value {
+        let arguments = &params["arguments"];
+        let Some(request) = self.current.as_mut().filter(|request| {
+            arguments["reply_id"] == request.reply_id
+                && request.answer.is_none()
+                && Instant::now() < request.deadline
+        }) else {
+            return tool_result("No matching active channel request.", true);
+        };
+        match params["name"].as_str() {
+            Some("acknowledge") if !request.accepted => {
+                request.accepted = true;
+                request.deadline = Instant::now() + REPLY_TIMEOUT;
+                tool_result("Channel request acknowledged.", false)
+            }
+            Some("reply") => {
+                let Some(text) = arguments["text"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty() && text.len() <= MAX_REPLY)
+                else {
+                    return tool_result("Provide a nonempty reply within the size limit.", true);
+                };
+                request.accepted = true;
+                request.answer = Some(text.to_owned());
+                request.deadline = Instant::now() + REPLY_TIMEOUT;
+                tool_result("Channel reply recorded.", false)
+            }
+            _ => tool_result("No matching channel action.", true),
+        }
+    }
+
+    fn client(
+        &mut self,
+        mut stream: UnixStream,
+        cfg: &ChannelConfig,
+        directory: &Path,
+        parent: &ProcessIdentity,
+        output: &mut impl Write,
+    ) -> Result<()> {
+        ProcessIdentity::peer(&stream)?;
+        configure(&stream)?;
+        let request =
+            read_frame::<Request>(&mut BufReader::new(&mut stream))?.ok_or_else(unavailable)?;
+        let expired = self
+            .current
+            .as_ref()
+            .is_some_and(|r| Instant::now() >= r.deadline);
+        if expired {
+            self.current = None;
+        }
+        let reply = if request.authorization != cfg.authorization {
+            Reply::Unavailable
+        } else if matches!(request.action, Action::Detach) {
+            self.current = None;
+            Reply::Detached
+        } else if !self.initialized
+            || !self.discovered
+            || !self.admission.confirm(directory, &cfg.server_name)
+        {
+            Reply::Unavailable
+        } else if let Ok(native) = native_session(&cfg.claude_home, parent.pid)
+            && native.session_id == cfg.thread_id
+            && native.cwd.canonicalize().ok().as_ref() == Some(&cfg.workspace)
+            && native.kind == "interactive"
+            && native.version == HARNESS_VERSION
+        {
+            match request.action {
+                Action::Inspect => Reply::Ready {
+                    harness: parent.clone(),
+                },
+                Action::Deliver { command_id, text } => {
+                    // Native busy metadata is a snapshot. If input wins a race, the
+                    // channel can queue it; no terminal text is ever attributed.
+                    if self.current.is_some() || native.status.as_deref() != Some("idle") {
+                        Reply::Busy
+                    } else if !journal::valid_id(&command_id)
+                        || text.trim().is_empty()
+                        || text.len() > 32 * 1024
+                    {
+                        Reply::Unavailable
+                    } else {
+                        let reply_id = journal::random_id()?;
+                        self.current = Some(RemoteRequest {
+                            command_id,
+                            reply_id: reply_id.clone(),
+                            deadline: Instant::now() + ACCEPT_TIMEOUT,
+                            accepted: false,
+                            answer: None,
+                        });
+                        write_frame(
+                            output,
+                            &json!({
+                                "jsonrpc":"2.0",
+                                "method":"notifications/claude/channel",
+                                "params":{"content":text, "meta":{"reply_id":reply_id}}
+                            }),
+                        )?;
+                        Reply::Queued
+                    }
+                }
+                Action::Poll { command_id } => match self
+                    .current
+                    .as_ref()
+                    .filter(|request| request.command_id == command_id)
+                {
+                    Some(request) if request.answer.is_some() => Reply::Completed {
+                        reply_id: request.reply_id.clone(),
+                        text: request.answer.clone().unwrap_or_default(),
+                    },
+                    Some(request) if request.accepted => Reply::Started {
+                        reply_id: request.reply_id.clone(),
+                    },
+                    Some(_) => Reply::Waiting,
+                    None => Reply::OutcomeUnknown,
+                },
+                Action::Finish {
+                    command_id,
+                    reply_id,
+                } => {
+                    if self.current.as_ref().is_some_and(|request| {
+                        request.command_id == command_id
+                            && request.reply_id == reply_id
+                            && request.answer.is_some()
+                    }) {
+                        self.current = None;
+                        Reply::Detached
+                    } else {
+                        Reply::OutcomeUnknown
+                    }
+                }
+                Action::Detach => unreachable!(),
+            }
+        } else {
+            Reply::Unavailable
+        };
+        write_frame(&mut stream, &reply)
+    }
+}
+
+pub fn native_session(home: &Path, pid: u32) -> Result<NativeSession> {
+    let file = safe_file(&home.join("sessions").join(format!("{pid}.json")))?;
+    let mut bytes = Vec::new();
+    file.take(64 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unavailable())?;
+    let session: NativeSession = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    if session.pid != pid {
+        return Err(unavailable());
+    }
+    Ok(session)
+}
+
+#[derive(Default)]
+struct Admission {
+    file_id: Option<(u64, u64)>,
+    offset: u64,
+    registered: bool,
+}
+
+impl Admission {
+    fn confirm(&mut self, directory: &Path, server: &str) -> bool {
+        self.read(directory, server).unwrap_or(false)
+    }
+
+    fn read(&mut self, directory: &Path, server: &str) -> Result<bool> {
+        const MAX_UNCHECKED: u64 = 2 * 1024 * 1024;
+        let mut file = safe_file(&directory.join(DIAGNOSTIC))?;
+        let metadata = file.metadata().map_err(|_| unavailable())?;
+        let file_id = (metadata.dev(), metadata.ino());
+        if self.file_id != Some(file_id) || metadata.len() < self.offset {
+            *self = Self {
+                file_id: Some(file_id),
+                ..Self::default()
+            };
+        }
+        let unchecked = metadata.len() - self.offset;
+        if unchecked > MAX_UNCHECKED {
+            // Admission can be withdrawn. Never trade bounded reads for stale proof.
+            self.registered = false;
+            self.offset = metadata.len();
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(self.offset))
+            .map_err(|_| unavailable())?;
+        let mut input = BufReader::new(file.take(unchecked));
+        let prefix = format!(" [DEBUG] MCP server \"{server}\": ");
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            let count = input
+                .read_until(b'\n', &mut bytes)
+                .map_err(|_| unavailable())?;
+            if bytes.last() != Some(&b'\n') {
+                return Ok(count == 0 && self.registered);
+            }
+            self.offset += count as u64;
+            // MCP initialization also succeeds for a blocked channel. Only the
+            // local vendor's channel registration diagnostic enables delivery.
+            if let Some((_, status)) = String::from_utf8_lossy(&bytes)
+                .trim_end()
+                .split_once(&prefix)
+            {
+                if matches!(
+                    status,
+                    "Channel notifications registered"
+                        | "Channel notifications re-registered after reconnect"
+                ) {
+                    self.registered = true;
+                } else if status.starts_with("Channel notifications skipped:") {
+                    self.registered = false;
+                }
+            }
+        }
+    }
+}
+
+fn safe_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| unavailable())?;
+    let info = file.metadata().map_err(|_| unavailable())?;
+    if !info.is_file() || info.uid() != owner_uid() {
+        return Err(unavailable());
+    }
+    Ok(file)
+}
+
+fn tool(name: &str, description: &str, reply: bool) -> Value {
+    let mut schema = json!({
+        "type":"object", "properties":{"reply_id":{"type":"string"}},
+        "required":["reply_id"], "additionalProperties":false,
+    });
+    if reply {
+        schema["properties"]["text"] = json!({"type":"string"});
+        schema["required"] = json!(["reply_id", "text"]);
+    }
+    json!({"name":name, "description":description, "inputSchema":schema})
+}
+
+fn tool_result(text: &str, error: bool) -> Value {
+    json!({"content":[{"type":"text","text":text}],"isError":error})
+}
+
+fn configure(stream: &UnixStream) -> Result<()> {
+    stream.set_nonblocking(false).map_err(|_| unavailable())?;
+    stream
+        .set_read_timeout(Some(RPC_TIMEOUT))
+        .map_err(|_| unavailable())?;
+    stream
+        .set_write_timeout(Some(RPC_TIMEOUT))
+        .map_err(|_| unavailable())
+}
+
+fn read_frame<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<Option<T>> {
+    let mut bytes = Vec::new();
+    input
+        .take(FRAME + 1)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|_| unavailable())?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() as u64 > FRAME || bytes.last() != Some(&b'\n') {
+        return Err(unavailable());
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| unavailable())
+}
+
+fn write_frame(output: &mut impl Write, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(|_| unavailable())?;
+    if bytes.len() as u64 >= FRAME {
+        return Err(unavailable());
+    }
+    output
+        .write_all(&bytes)
+        .and_then(|()| output.write_all(b"\n"))
+        .and_then(|()| output.flush())
+        .map_err(|_| unavailable())
+}
+
+pub fn unavailable() -> Error {
+    Error::new(
+        6,
+        "channel_unavailable",
+        "Claude Code did not verify the selected interactive channel.",
+    )
+}

@@ -1,3 +1,4 @@
+mod claude;
 mod codex;
 
 use serde::{Deserialize, Serialize};
@@ -6,9 +7,10 @@ use std::{
     sync::mpsc,
 };
 
-use crate::api::{Error, Result};
+use crate::api::Result;
 
 use super::{
+    approvals::{ApprovalOutcome, Decision, Prompt},
     config::{AgentConfig, Harness, ProfileMode},
     terminal::{ProcessIdentity, SocketIdentity, TerminalTarget},
 };
@@ -46,12 +48,12 @@ pub struct Source {
     pub profile: Option<EffectiveProfile>,
 }
 
-#[derive(Clone)]
-pub struct LaunchSpec {
+pub struct LaunchSpec<'a> {
     pub agent: AgentConfig,
     pub runtime_dir: PathBuf,
     pub private_state: PathBuf,
     pub model: Option<String>,
+    pub terminal_ready: &'a mut dyn FnMut(&TerminalTarget) -> Result<()>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -63,13 +65,25 @@ pub struct AttachSpec {
 pub struct LiveSession {
     pub source: Source,
     pub terminal: Option<TerminalTarget>,
+    pub interrupt: bool,
+    pub approvals: bool,
     pub commands: mpsc::SyncSender<AdapterCommand>,
     pub events: mpsc::Receiver<AdapterEvent>,
 }
 
 pub enum AdapterCommand {
-    Send { command_id: String, text: String },
-    Interrupt { turn_id: String },
+    Send {
+        command_id: String,
+        text: String,
+    },
+    Interrupt {
+        turn_id: String,
+    },
+    Answer {
+        turn_id: String,
+        request_id: String,
+        decision: Decision,
+    },
     Stop,
     Disconnect,
 }
@@ -84,6 +98,16 @@ pub enum AdapterEvent {
         status: TurnStatus,
     },
     Busy,
+    ApprovalRequested {
+        turn_id: String,
+        prompt: Prompt,
+    },
+    ApprovalResolved {
+        turn_id: String,
+        request_id: String,
+        request_fingerprint: String,
+        status: ApprovalOutcome,
+    },
     OutcomeUnknown,
     ReconnectRequired {
         reason: Option<String>,
@@ -105,19 +129,29 @@ pub enum TurnStatus {
 pub trait Adapter {
     fn probe(&self, cfg: &AgentConfig) -> Result<Capabilities>;
     fn verify_source(&self, cfg: &AgentConfig, socket: &Path, thread: &str) -> Result<AttachSpec>;
-    fn start(&self, spec: LaunchSpec) -> Result<LiveSession>;
+    fn start(&self, spec: LaunchSpec<'_>) -> Result<LiveSession>;
     fn connect(&self, spec: AttachSpec) -> Result<LiveSession>;
+    fn recover(
+        &self,
+        spec: AttachSpec,
+        terminal: Option<TerminalTarget>,
+        managed: bool,
+    ) -> Result<LiveSession>;
 }
 
 pub fn for_harness(harness: Harness) -> Result<&'static dyn Adapter> {
     match harness {
         Harness::Codex => Ok(&codex::Codex),
-        Harness::ClaudeCode => Err(Error::new(
-            6,
-            "adapter_unavailable",
-            "Claude Code channel integration is unavailable.",
-        )),
+        Harness::ClaudeCode => Ok(&claude::Claude),
     }
+}
+
+pub fn open_claude(
+    cfg: &AgentConfig,
+    resume: &str,
+    context: &super::journal::JournalContext,
+) -> Result<()> {
+    claude::open_interactive(cfg, resume, context)
 }
 
 pub fn runtime_dir() -> Result<tempfile::TempDir> {

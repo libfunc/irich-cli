@@ -81,6 +81,36 @@ irich history cancel JOB_ID --json
 
 Coverage checks do not schedule work. Backfills need explicit consent and run on the server. Repeat `--wallet` to include additional addresses. Review the resulting coverage before rerunning the query.
 
+## Local Claude Code bridge
+
+Claude Code 2.1.331 needs a first-party Anthropic login in the selected local configuration and Channels enabled for the account or organization. For a standard launch, select an installed, approved channel plugin using `--claude-channel-plugin PLUGIN@MARKETPLACE`. The plugin's manifest registers an MCP server named `irich` with this command contract.
+
+```json
+{
+  "mcpServers": {
+    "irich": {
+      "type": "stdio",
+      "command": "/absolute/path/to/irich",
+      "args": ["bridge", "claude-channel", "${IRICH_CLAUDE_RUNTIME}"]
+    }
+  }
+}
+```
+
+The bridge sets the runtime directory for each launch. Claude Code supplies the plugin and channel approval. [Claude Code Channels](https://code.claude.com/docs/en/channels)
+
+```sh
+irich bridge agent add analyst --harness claude-code --profile-mode custom \
+  --workspace /path/to/workspace --claude-home /path/to/claude-profile \
+  --claude-channel-plugin PLUGIN@MARKETPLACE
+irich bridge doctor --agent analyst
+irich bridge start --agent analyst
+```
+
+For local channel development, choose `--claude-development-channel` in place of the plugin option. Confirm development channel activation in the Claude terminal. Check `irich bridge status` for the session ID and use `irich bridge attach SESSION_ID` to enter its terminal.
+
+To connect a stopped existing conversation, use `irich bridge claude-resume --agent analyst --thread CLAUDE_SESSION_UUID` in a terminal. Follow the printed share command from a second terminal once the channel is ready. Approval prompts and generation interrupts remain in Claude Code. The Workspace and i.rich only profiles require separate verification before they can be offered for Claude Code.
+
 ## Output and exit codes
 
 `--json` writes one JSON result to stdout. Progress, preview notices and errors use stderr. HTTP errors preserve the service's code, message, retry delay and quota details where available. Validation or syntax failures, denied requests and incomplete transfers return nonzero exit codes.

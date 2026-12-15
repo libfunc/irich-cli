@@ -47,6 +47,32 @@ impl ProcessIdentity {
         }
         Ok(process)
     }
+
+    pub fn stop_recovered(&self) -> Result<()> {
+        if !self.is_live() {
+            return Ok(());
+        }
+        if self.uid != owner_uid() {
+            return Err(stale_process());
+        }
+        // SAFETY: The positive PID and its owner and birth time were verified above.
+        let sent = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
+        if sent != 0 && self.is_live() {
+            return Err(stale_process());
+        }
+        self.wait_for_exit()
+    }
+
+    fn wait_for_exit(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.is_live() {
+            if Instant::now() >= deadline {
+                return Err(Error::local("The owned process is still running."));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
 }
 
 pub fn owner_uid() -> u32 {
@@ -340,6 +366,26 @@ impl TerminalTarget {
         if child.try_wait().map_err(|_| stale_process())?.is_some() {
             return Ok(());
         }
+        self.request_stop()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().map_err(|_| stale_process())?.is_none() {
+            if Instant::now() >= deadline {
+                return Err(Error::local("The owned Screen session is still running."));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+
+    pub fn stop_recovered(&self) -> Result<()> {
+        if !self.process.is_live() {
+            return Ok(());
+        }
+        self.request_stop()?;
+        self.process.wait_for_exit()
+    }
+
+    fn request_stop(&self) -> Result<()> {
         if !self.is_live() {
             return Err(stale_process());
         }
@@ -351,13 +397,6 @@ impl TerminalTarget {
             .map_err(|_| Error::local("Could not stop the owned Screen terminal."))?;
         if !status.success() {
             return Err(Error::local("Screen did not confirm the terminal stop."));
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while child.try_wait().map_err(|_| stale_process())?.is_none() {
-            if Instant::now() >= deadline {
-                return Err(Error::local("The owned Screen session is still running."));
-            }
-            std::thread::sleep(Duration::from_millis(25));
         }
         Ok(())
     }

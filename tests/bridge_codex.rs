@@ -110,6 +110,8 @@ mod codex {
     const REMOTE: &str = "verified-remote-turn";
     const COMMAND: &str = "AAAAAAAAAAAAAAAAAAAAAQ";
     const TURN: &str = "AAAAAAAAAAAAAAAAAAAAAg";
+    const DECISION: &str = "AAAAAAAAAAAAAAAAAAAAAw";
+    const NATIVE_APPROVAL: u64 = 808;
 
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum ReplyMode {
@@ -117,6 +119,7 @@ mod codex {
         LostStart,
         AutoStart,
         ReceiptLimit,
+        Approval,
     }
 
     fn limited_reply() -> String {
@@ -130,6 +133,7 @@ mod codex {
         home: PathBuf,
         stop: Arc<AtomicBool>,
         calls: Arc<Mutex<Vec<Value>>>,
+        local_deny: Arc<AtomicBool>,
         accept: Option<thread::JoinHandle<()>>,
     }
 
@@ -148,13 +152,26 @@ mod codex {
             listener.set_nonblocking(true).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let calls = Arc::new(Mutex::new(Vec::new()));
+            let local_deny = Arc::new(AtomicBool::new(false));
             let accept = {
-                let (stop, calls, home) = (stop.clone(), calls.clone(), home.clone());
+                let (stop, calls, home, local_deny) = (
+                    stop.clone(),
+                    calls.clone(),
+                    home.clone(),
+                    local_deny.clone(),
+                );
                 thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
                         if let Ok((stream, _)) = listener.accept() {
-                            let (calls, home, stop) = (calls.clone(), home.clone(), stop.clone());
-                            thread::spawn(move || serve(stream, &home, &calls, &stop, mode));
+                            let (calls, home, stop, local_deny) = (
+                                calls.clone(),
+                                home.clone(),
+                                stop.clone(),
+                                local_deny.clone(),
+                            );
+                            thread::spawn(move || {
+                                serve(stream, &home, &calls, &stop, &local_deny, mode)
+                            });
                         } else {
                             thread::sleep(Duration::from_millis(10));
                         }
@@ -167,6 +184,7 @@ mod codex {
                 home,
                 stop,
                 calls,
+                local_deny,
                 accept: Some(accept),
             }
         }
@@ -189,6 +207,7 @@ mod codex {
         home: &Path,
         calls: &Mutex<Vec<Value>>,
         stop: &AtomicBool,
+        local_deny: &AtomicBool,
         mode: ReplyMode,
     ) {
         stream.set_nonblocking(false).unwrap();
@@ -201,7 +220,12 @@ mod codex {
         ws.get_ref()
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
+        let mut awaiting_approval = false;
         while !stop.load(Ordering::Relaxed) {
+            if awaiting_approval && local_deny.load(Ordering::Acquire) {
+                resolve_approval(&mut ws, false);
+                awaiting_approval = false;
+            }
             let request: Value = match ws.read() {
                 Ok(Message::Text(text)) => serde_json::from_str(&text).unwrap(),
                 Err(tungstenite::Error::Io(error))
@@ -214,8 +238,17 @@ mod codex {
                 }
                 _ => return,
             };
-            let method = request["method"].as_str().unwrap();
             calls.lock().unwrap().push(request.clone());
+            if request["id"] == NATIVE_APPROVAL && request.get("method").is_none() {
+                if awaiting_approval {
+                    let approved = request["result"]["decision"] == "accept"
+                        && !local_deny.load(Ordering::Acquire);
+                    resolve_approval(&mut ws, approved);
+                    awaiting_approval = false;
+                }
+                continue;
+            }
+            let method = request["method"].as_str().unwrap();
             let to_send = match method {
                 "initialize" => json!({"userAgent":"codex_cli_rs/0.177.4 (Test)","codexHome":home}),
                 "initialized" => continue,
@@ -311,6 +344,18 @@ mod codex {
                     );
                     ws.send(Message::text(chunk.to_string())).unwrap();
                 }
+                if mode == ReplyMode::Approval {
+                    for (id, turn) in [(NATIVE_APPROVAL + 1, LOCAL), (NATIVE_APPROVAL, REMOTE)] {
+                        ws.send(Message::text(json!({
+                            "id":id, "method":"item/commandExecution/requestApproval", "params":{
+                                "threadId":REQUESTED,"turnId":turn,"itemId":"shell-1",
+                                "command":"pwd","availableDecisions":["accept","decline"],
+                            }
+                        }).to_string())).unwrap();
+                    }
+                    awaiting_approval = true;
+                    continue;
+                }
                 for notification in [
                     event(
                         "item/reasoning/textDelta",
@@ -328,6 +373,28 @@ mod codex {
                     ws.send(Message::text(notification.to_string())).unwrap();
                 }
             }
+        }
+    }
+
+    fn resolve_approval(ws: &mut tungstenite::WebSocket<UnixStream>, allowed: bool) {
+        for message in [
+            event(
+                "serverRequest/resolved",
+                json!({"threadId":REQUESTED,"requestId":NATIVE_APPROVAL}),
+            ),
+            event(
+                "item/completed",
+                json!({
+                    "threadId":REQUESTED,"turnId":REMOTE,
+                    "item":{"id":"shell-1","type":"commandExecution","status":if allowed {"completed"} else {"declined"}},
+                }),
+            ),
+            event(
+                "turn/completed",
+                json!({"threadId":REQUESTED,"turn":{"id":REMOTE,"status":"completed"}}),
+            ),
+        ] {
+            ws.send(Message::text(message.to_string())).unwrap();
         }
     }
 
@@ -466,6 +533,78 @@ mod codex {
         assert_exact_attachment(ReplyMode::ReceiptLimit);
     }
 
+    #[test]
+    fn first_native_approval_wins_and_only_attributed_requests_are_forwarded() {
+        for local_wins in [true, false] {
+            let config = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let app = App::spawn(ReplyMode::Approval);
+            add(config.path(), workspace.path(), &app.home);
+            let offer = success(share(config.path(), &app.socket, REQUESTED));
+            let attached = success(
+                bridge(config.path())
+                    .args(["connect", offer["id"].as_str().unwrap()])
+                    .output()
+                    .unwrap(),
+            );
+            let id = attached["session_id"].as_str().unwrap();
+            let _cleanup = ExternalConnection {
+                config: config.path(),
+                id,
+            };
+            let attached = record(&record_path(config.path(), id));
+            let submission = request(
+                &attached,
+                json!({"type":"dispatch","command":{
+                    "type":"send","id":COMMAND,"turn_id":TURN,"text":"Confirm a workspace operation"
+                }}),
+            );
+            assert_eq!(submission["event"]["type"], "accepted");
+            let prompts = poll_until(&attached, "approval_requested");
+            let approvals: Vec<_> = prompts["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["event"]["type"] == "approval_requested")
+                .collect();
+            assert_eq!(approvals.len(), 1);
+            let prompt = &approvals[0]["event"];
+            let decide = json!({"type":"dispatch","command":{
+                "type":"approval_decision","id":DECISION,"turn_id":TURN,
+                "request_id":prompt["request_id"],"request_fingerprint":prompt["request_fingerprint"],
+                "decision":"allow_once"
+            }});
+            if local_wins {
+                app.local_deny.store(true, Ordering::Release);
+            }
+            let submitted = request(&attached, decide.clone());
+            if !local_wins {
+                assert_eq!(submitted["event"]["type"], "accepted");
+            }
+            let events = poll_until(&attached, "approval_resolved");
+            let resolved = events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["event"]["type"] == "approval_resolved")
+                .unwrap();
+            assert_eq!(
+                resolved["event"]["status"],
+                if local_wins { "denied" } else { "allowed" }
+            );
+            let _ = request(&attached, decide);
+            let calls = app.calls.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .filter(|call| call["id"] == NATIVE_APPROVAL)
+                    .count()
+                    <= 1
+            );
+            assert!(!calls.iter().any(|call| call["id"] == NATIVE_APPROVAL + 1));
+        }
+    }
+
     fn assert_exact_attachment(mode: ReplyMode) {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -534,6 +673,13 @@ mod codex {
         let first = poll_until(&attached, "completed");
         let second = poll_until(&attached, "completed");
         assert_eq!(first, second);
+        let replay = || {
+            request(
+                &attached,
+                json!({"type":"dispatch","command":{"type":"send","id":COMMAND,"turn_id":TURN,"text":"private question"}}),
+            )
+        };
+        assert_eq!(replay()["event"]["type"], "completed");
         let events = first["events"].as_array().unwrap();
         let forwarded_turns: Vec<_> = events
             .iter()
@@ -555,6 +701,7 @@ mod codex {
             )["events"],
             json!([])
         );
+        assert_eq!(replay()["event"]["type"], "completed_receipt");
         assert!(
             !fs::read_to_string(&path)
                 .unwrap()
@@ -618,7 +765,7 @@ mod codex {
         );
         poll_until(&attached, "outcome_unknown");
         assert_eq!(record(&path)["pending"]["stage"], "outcome_unknown");
-        assert_eq!(request(&attached, send)["type"], "denied");
+        assert_eq!(request(&attached, send)["event"]["type"], "outcome_unknown");
         // A newly invoked CLI observes the stopped adapter and the same pending command.
         let current = success(bridge(config.path()).arg("status").output().unwrap());
         assert_eq!(current["sessions"][0]["state"], "reconnect_required");

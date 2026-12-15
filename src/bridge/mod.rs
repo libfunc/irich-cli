@@ -1,5 +1,8 @@
 mod adapters;
+mod approvals;
+mod channel;
 mod config;
+mod delivery;
 mod journal;
 mod session;
 mod terminal;
@@ -67,6 +70,18 @@ enum Action {
         #[arg(allow_hyphen_values = true)]
         offer_id: String,
     },
+    /// Reconnect to the previously verified local conversation.
+    Recover {
+        #[arg(allow_hyphen_values = true)]
+        session_id: String,
+    },
+    /// Open the exact stopped Claude Code conversation here with its local channel.
+    ClaudeResume {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        thread: String,
+    },
     /// Stop a session and the terminal owned by its worker.
     Stop {
         #[arg(allow_hyphen_values = true)]
@@ -82,6 +97,8 @@ enum Action {
         #[arg(allow_hyphen_values = true)]
         session_id: String,
     },
+    #[command(hide = true)]
+    ClaudeChannel { runtime: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -107,6 +124,9 @@ impl BridgeCommand {
         _ca_cert: Option<&Path>,
         machine: bool,
     ) -> Result<()> {
+        if let Action::ClaudeChannel { runtime } = &self.action {
+            return channel::serve(runtime);
+        }
         let state = StateDir::open(profile)?;
         let value = match &self.action {
             Action::Doctor { agent } => doctor(&state, agent.as_deref())?,
@@ -152,9 +172,16 @@ impl BridgeCommand {
             Action::Connect { offer_id } => {
                 session_summary(&state, &state.consume_offer(offer_id, None)?)
             }
+            Action::Recover { session_id } => {
+                session_summary(&state, &state.recover_host(session_id)?.record)
+            }
+            Action::ClaudeResume { agent, thread } => {
+                return adapters::open_claude(&state.agent(agent)?, thread, &state.context);
+            }
             Action::Stop { session_id } => lifecycle(&state, session_id, false)?,
             Action::Disconnect { session_id } => lifecycle(&state, session_id, true)?,
             Action::SessionWorker { session_id } => return session::worker(&state, session_id),
+            Action::ClaudeChannel { .. } => unreachable!(),
         };
         print_result(&value, machine)
     }
@@ -247,7 +274,7 @@ fn lifecycle(state: &StateDir, session_id: &str, disconnect: bool) -> Result<Val
     if record.stage == stage {
         return Ok(session_summary(state, &record));
     }
-    let host = SessionHost::recover(record)?;
+    let host = state.recover_host(session_id)?;
     let id = journal::random_id()?;
     if disconnect {
         host.dispatch(SessionCommand::Disconnect { id })?;
