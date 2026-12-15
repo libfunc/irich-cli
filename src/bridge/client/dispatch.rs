@@ -761,25 +761,7 @@ fn receive(
     }
     let previous = start
         .as_ref()
-        .filter(|start| start.resume && start.source == "managed")
-        .and_then(|start| {
-            journal
-                .sessions
-                .values()
-                .filter(|prior| {
-                    prior.source_id == start.source_id
-                        && prior.agent_id == start.agent_id
-                        && prior.address.chat_id == address.chat_id
-                        && counter(&prior.address.generation) < counter(&address.generation)
-                })
-                .max_by_key(|prior| counter(&prior.address.generation))
-        })
-        .and_then(|prior| {
-            state
-                .record(&prior.address.session_id)
-                .ok()
-                .filter(|record| prior.exact(record, &journal.device))
-        });
+        .and_then(|start| previous_session(state, journal, start, &address, jobs));
     let entry = CommandAddress {
         address: address.clone(),
         kind: frame.kind.clone(),
@@ -824,6 +806,47 @@ fn receive(
         });
     });
     Ok(())
+}
+
+fn previous_session(
+    state: &StateDir,
+    journal: &RelayJournal,
+    start: &Start,
+    address: &Address,
+    jobs: &BTreeSet<String>,
+) -> Option<SessionRecord> {
+    if !start.resume || start.source != "managed" {
+        return None;
+    }
+    let mut verified: Option<SessionRecord> = None;
+    for prior in journal.sessions.values().filter(|prior| {
+        prior.source_id == start.source_id
+            && prior.agent_id == start.agent_id
+            && prior.address.chat_id == address.chat_id
+            && counter(&prior.address.generation) < counter(&address.generation)
+    }) {
+        if jobs.contains(&prior.address.session_id) {
+            return None;
+        }
+        let record = match state.record(&prior.address.session_id) {
+            Ok(record) if prior.exact(&record, &journal.device) => record,
+            Err(error) if error.code() == "session_not_found" => continue,
+            _ => return None,
+        };
+        if record.has_live_processes() {
+            return None;
+        }
+        // The source is published only after Ready. A failed launch attempt has its
+        // own binding and leaves the preceding verified source intact.
+        if record.source.is_some()
+            && verified
+                .as_ref()
+                .is_none_or(|old| old.binding.generation < record.binding.generation)
+        {
+            verified = Some(record);
+        }
+    }
+    verified
 }
 
 fn apply(
@@ -1032,6 +1055,78 @@ fn session_state(original: &Frame, source: &str, status: &str) -> Result<Frame> 
 mod tests {
     use super::*;
     use crate::auth::Profile;
+
+    #[test]
+    fn resume_reuses_the_last_verified_source_after_a_failed_launch() {
+        use crate::bridge::terminal::ProcessIdentity;
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile::fixture("http://127.0.0.1:1", temp.path().to_owned());
+        let state = StateDir::open(&profile).unwrap();
+        let id = || journal::random_id().unwrap();
+        let device = id();
+        let agent = id();
+        let chat = id();
+        let source = id();
+        let mut relay = RelayJournal::open(&state, &device).unwrap();
+        journal::private_dir(&state.root.join("sessions")).unwrap();
+        let add = |relay: &mut RelayJournal, generation: u64, source_record: Value| {
+            let session = id();
+            let address = Address {
+                chat_id: chat.clone(),
+                session_id: session.clone(),
+                generation: generation.to_string(),
+                revision: "1".into(),
+            };
+            relay.sessions.insert(
+                session.clone(),
+                RelaySession {
+                    address,
+                    agent_id: agent.clone(),
+                    source_id: source.clone(),
+                },
+            );
+            let dir = state.root.join("sessions").join(&session);
+            journal::private_dir(&dir).unwrap();
+            let record: SessionRecord = serde_json::from_value(json!({
+                "version":journal::VERSION,"context":state.context,"binding":{
+                    "device_id":device,"agent_id":agent,"chat_id":chat,"session_id":session,"generation":generation,"revision":1
+                },"owner":"managed","agent":{"id":agent,"alias":"fixture","name":"Fixture","workspace":temp.path(),
+                    "workspace_alias":"Fixture","mode":"custom","harness":"codex","binary":"/bin/false","revision":1
+                },"stage":"reconnect_required","source":source_record,"last_confirmed_position":0,"completed_command_ids":[]
+            })).unwrap();
+            record.save(&dir.join("record.json")).unwrap();
+            session
+        };
+        let verified = add(
+            &mut relay,
+            1,
+            json!({"thread_id":"verified-thread","socket":{
+            "path":"/fixture/source","locator":"/fixture/source","device":0,"inode":0
+        },"process":{"pid":0,"started_at":0,"uid":0}}),
+        );
+        let failed = add(&mut relay, 2, Value::Null);
+        let address = Address {
+            chat_id: chat,
+            session_id: id(),
+            generation: "3".into(),
+            revision: "1".into(),
+        };
+        let start: Start = serde_json::from_value(json!({"agent_id":agent,"history_generation":"1","profile_revision":"1",
+            "profile":"custom","permissions":[],"source":"managed","source_id":source,"resume":true})).unwrap();
+        let mut jobs = BTreeSet::new();
+        let select =
+            |jobs: &BTreeSet<String>| previous_session(&state, &relay, &start, &address, jobs);
+        assert_eq!(select(&jobs).unwrap().binding.session_id, verified);
+        jobs.insert(failed.clone());
+        assert!(select(&jobs).is_none());
+        jobs.clear();
+        let mut record = state.record(&failed).unwrap();
+        record.starting_worker = Some(ProcessIdentity::read(std::process::id()).unwrap());
+        record
+            .save(&state.root.join("sessions").join(failed).join("record.json"))
+            .unwrap();
+        assert!(select(&jobs).is_none());
+    }
 
     #[test]
     fn a_removed_agent_waits_for_the_pending_catalog_receipt() {

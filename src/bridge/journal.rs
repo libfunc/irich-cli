@@ -152,6 +152,21 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
+    pub fn has_live_processes(&self) -> bool {
+        self.starting_worker
+            .as_ref()
+            .is_some_and(ProcessIdentity::is_live)
+            || self
+                .control
+                .as_ref()
+                .is_some_and(|control| control.process.is_live())
+            || self
+                .source
+                .as_ref()
+                .is_some_and(|source| source.process.is_live())
+            || self.terminal.as_ref().is_some_and(TerminalTarget::is_live)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let mut record: Self = read_optional(path)?.ok_or_else(|| {
             Error::new(

@@ -498,12 +498,7 @@ impl StateDir {
             return Err(reconnect());
         }
         let native = source.source.as_ref().ok_or_else(reconnect)?;
-        if native.process.is_live()
-            || source
-                .terminal
-                .as_ref()
-                .is_some_and(|terminal| terminal.is_live())
-        {
+        if source.has_live_processes() {
             return Err(reconnect());
         }
         self.launch(agent, binding, None, Some(native.thread_id.clone()))
