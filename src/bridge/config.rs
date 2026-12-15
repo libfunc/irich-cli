@@ -141,9 +141,18 @@ impl StateDir {
             .ok_or_else(|| Error::new(5, "agent_not_found", "No local agent has that alias."))
     }
 
+    pub fn agent_is_current(&self, profile: &AgentConfig) -> bool {
+        self.agent(&profile.alias)
+            .is_ok_and(|agent| agent.id == profile.id && agent.revision == profile.revision)
+    }
+
+    pub fn lock_agents(&self) -> Result<fs::File> {
+        journal::lock(&self.root.join("agents.lock"))
+    }
+
     pub fn add(&self, options: &AgentOptions) -> Result<AgentConfig> {
         validate_alias(&options.alias)?;
-        let _lock = journal::lock(&self.root.join("agents.lock"))?;
+        let _lock = self.lock_agents()?;
         let mut agents = self.agents()?;
         if agents.iter().any(|agent| agent.alias == options.alias) {
             return Err(Error::new(
@@ -177,12 +186,13 @@ impl StateDir {
     }
 
     pub fn update(&self, options: &AgentUpdate) -> Result<AgentConfig> {
-        let _lock = journal::lock(&self.root.join("agents.lock"))?;
+        let _lock = self.lock_agents()?;
         let mut agents = self.agents()?;
         let agent = agents
             .iter_mut()
             .find(|agent| agent.alias == options.alias)
             .ok_or_else(|| Error::new(5, "agent_not_found", "No local agent has that alias."))?;
+        let previous = agent.clone();
         if let Some(name) = &options.name {
             agent.name = display_name(name)?;
         }
@@ -201,17 +211,23 @@ impl StateDir {
         if let Some(home) = &options.codex_home {
             agent.codex_home = Some(directory(home)?);
         }
-        agent.revision = agent
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| Error::local("The local agent revision is exhausted."))?;
+        if agent.workspace != previous.workspace
+            || agent.binary != previous.binary
+            || agent.codex_home != previous.codex_home
+            || agent.mode != previous.mode
+        {
+            agent.revision = agent
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| Error::local("The local profile revision is exhausted."))?;
+        }
         let result = agent.clone();
         journal::save(&self.root.join("agents.json"), &agents)?;
         Ok(result)
     }
 
     pub fn remove(&self, alias: &str) -> Result<AgentConfig> {
-        let _lock = journal::lock(&self.root.join("agents.lock"))?;
+        let _lock = self.lock_agents()?;
         let mut agents = self.agents()?;
         let index = agents
             .iter()
@@ -224,10 +240,14 @@ impl StateDir {
 
     fn workspace(&self, path: &Path) -> Result<PathBuf> {
         let path = directory(path)?;
-        let bridge = self.root.parent().expect("bridge root has a parent");
-        if bridge.starts_with(&path) || path.starts_with(bridge) {
+        let config = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .expect("CLI configuration root");
+        if config.starts_with(&path) || path.starts_with(config) {
             return Err(Error::usage(
-                "Choose a workspace separate from the bridge directory.",
+                "Choose a workspace separate from the CLI configuration directory.",
             ));
         }
         Ok(path)

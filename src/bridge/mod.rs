@@ -112,7 +112,7 @@ impl BridgeCommand {
             Action::Status => json!({
                 "origin": state.context.origin,
                 "profile": state.context.profile,
-                "sessions": state.session_records()?.iter().map(session_summary).collect::<Vec<_>>(),
+                "sessions": state.session_records()?.iter().map(|record| session_summary(&state, record)).collect::<Vec<_>>(),
                 "offers": state.offers()?.iter().map(offer_summary).collect::<Vec<_>>(),
             }),
             Action::Attach { session_id } => {
@@ -130,10 +130,10 @@ impl BridgeCommand {
                 let agent = state.agent(agent)?;
                 let binding = session::local_binding(&agent)?;
                 let session = state.start(agent, binding)?;
-                session_summary(&session.record)
+                session_summary(&state, &session.record)
             }
             Action::Connect { offer_id } => {
-                session_summary(&state.consume_offer(offer_id, None)?.record)
+                session_summary(&state, &state.consume_offer(offer_id, None)?.record)
             }
             Action::Stop { session_id } => lifecycle(&state, session_id, false)?,
             Action::Disconnect { session_id } => lifecycle(&state, session_id, true)?,
@@ -197,8 +197,10 @@ fn offer_summary(offer: &Offer) -> Value {
     })
 }
 
-fn session_summary(record: &SessionRecord) -> Value {
-    let stage = if record.stage == Stage::Ready && SessionHost::recover(record.clone()).is_err() {
+fn session_summary(state: &StateDir, record: &SessionRecord) -> Value {
+    let stage = if record.stage == Stage::Ready
+        && (!state.agent_is_current(&record.agent) || SessionHost::recover(record.clone()).is_err())
+    {
         Stage::ReconnectRequired
     } else {
         record.stage
@@ -226,7 +228,7 @@ fn lifecycle(state: &StateDir, session_id: &str, disconnect: bool) -> Result<Val
     };
     let record = state.record(session_id)?;
     if record.stage == stage {
-        return Ok(session_summary(&record));
+        return Ok(session_summary(state, &record));
     }
     let host = SessionHost::recover(record)?;
     let id = journal::random_id()?;
@@ -239,7 +241,7 @@ fn lifecycle(state: &StateDir, session_id: &str, disconnect: bool) -> Result<Val
     while Instant::now() < deadline {
         let record = state.record(session_id)?;
         if record.stage == stage {
-            return Ok(session_summary(&record));
+            return Ok(session_summary(state, &record));
         }
         std::thread::sleep(Duration::from_millis(50));
     }

@@ -604,7 +604,9 @@ impl Rpc {
         rpc.version = response["userAgent"]
             .as_str()
             .and_then(|value| value.split_whitespace().next())
-            .and_then(|value| value.strip_prefix("irich-bridge/"))
+            // An existing server can keep the User-Agent product of its first client.
+            .and_then(|product| product.split_once('/'))
+            .map(|(_, version)| version)
             .filter(|value| valid_version(value))
             .ok_or_else(unavailable)?
             .to_owned();
@@ -881,17 +883,16 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                     break;
                 }
             }
-            if let Some(processes) = &mut owned {
-                if processes.app.try_wait().ok().flatten().is_some()
-                    || !processes.terminal.is_live()
-                {
-                    let _ = outgoing.send(if active.is_some() {
-                        AdapterEvent::OutcomeUnknown
-                    } else {
-                        AdapterEvent::ReconnectRequired { reason: None }
-                    });
-                    break;
-                }
+            if let Some(processes) = &mut owned
+                && (processes.app.try_wait().ok().flatten().is_some()
+                    || !processes.terminal.is_live())
+            {
+                let _ = outgoing.send(if active.is_some() {
+                    AdapterEvent::OutcomeUnknown
+                } else {
+                    AdapterEvent::ReconnectRequired { reason: None }
+                });
+                break;
             }
         }
         if let Some(processes) = owned {

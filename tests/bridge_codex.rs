@@ -47,6 +47,7 @@ fn agent_alias_survives_config_updates_and_origins_do_not_share_settings() {
     );
     let updated: Value = serde_json::from_slice(&updated.stdout).unwrap();
     assert_eq!(created["id"], updated["id"]);
+    assert_eq!(created["profile_revision"], updated["profile_revision"]);
     assert_eq!(updated["name"], "Research Lab");
 
     let other = bridge(config.path())
@@ -161,6 +162,7 @@ mod codex {
         lose_start: bool,
         auto_start: bool,
     ) {
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -186,7 +188,7 @@ mod codex {
             let method = request["method"].as_str().unwrap();
             calls.lock().unwrap().push(request.clone());
             let to_send = match method {
-                "initialize" => json!({"userAgent":"irich-bridge/0.177.4 (Test)","codexHome":home}),
+                "initialize" => json!({"userAgent":"codex_cli_rs/0.177.4 (Test)","codexHome":home}),
                 "initialized" => continue,
                 "account/read" => json!({"requiresOpenaiAuth":true,"account":{"type":"apiKey"}}),
                 "thread/loaded/list" => json!({"data":["discard",REQUESTED],"nextCursor":null}),
@@ -275,6 +277,7 @@ mod codex {
         json!({ "method":method,"params":params })
     }
 
+    #[track_caller]
     fn success(output: Output) -> Value {
         assert!(
             output.status.success(),
@@ -284,6 +287,7 @@ mod codex {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    #[track_caller]
     fn error(output: Output) -> Value {
         assert!(
             !output.status.success(),
@@ -328,6 +332,17 @@ mod codex {
             .unwrap()
     }
 
+    struct ExternalConnection<'a> {
+        config: &'a Path,
+        id: &'a str,
+    }
+
+    impl Drop for ExternalConnection<'_> {
+        fn drop(&mut self) {
+            let _ = bridge(self.config).args(["disconnect", self.id]).output();
+        }
+    }
+
     fn record_path(config: &Path, session: &str) -> PathBuf {
         let profile = fs::read_dir(config.join("bridge"))
             .unwrap()
@@ -350,6 +365,7 @@ mod codex {
         payload["authorization"] = record["authorization"].clone();
         let socket = record["control"]["socket"]["path"].as_str().unwrap();
         let mut stream = UnixStream::connect(socket).unwrap();
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -402,6 +418,10 @@ mod codex {
                 .unwrap(),
         );
         let session_id = attached["session_id"].as_str().unwrap();
+        let _cleanup = ExternalConnection {
+            config: config.path(),
+            id: session_id,
+        };
         let path = record_path(config.path(), session_id);
         let attached = record(&path);
         assert_eq!(attached["source"]["thread_id"], REQUESTED);
@@ -454,10 +474,8 @@ mod codex {
         let events = first["events"].as_array().unwrap();
         let forwarded_turns: Vec<_> = events
             .iter()
-            .filter_map(|event| {
-                (event["event"]["type"] == "completed")
-                    .then(|| event["event"]["harness_turn_id"].as_str().unwrap())
-            })
+            .filter(|event| event["event"]["type"] == "completed")
+            .map(|event| event["event"]["harness_turn_id"].as_str().unwrap())
             .collect();
         assert_eq!(forwarded_turns, [REMOTE]);
         assert_eq!(events.last().unwrap()["event"]["text"], "early reply");
@@ -474,6 +492,16 @@ mod codex {
                 .contains("private question")
         );
         assert!(!fs::read_to_string(&path).unwrap().contains("early reply"));
+        success(
+            bridge(config.path())
+                .args(["agent", "remove", "research"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            request(&attached, json!({"type":"poll","ack":0}))["type"],
+            "denied"
+        );
         let stopped = success(
             bridge(config.path())
                 .args(["disconnect", session_id])
@@ -508,6 +536,10 @@ mod codex {
                 .unwrap(),
         );
         let id = attached["session_id"].as_str().unwrap();
+        let _cleanup = ExternalConnection {
+            config: config.path(),
+            id,
+        };
         let path = record_path(config.path(), id);
         let attached = record(&path);
         let send = json!({"type":"dispatch","command":{"type":"send","id":COMMAND,"turn_id":TURN,"text":"never replay"}});
