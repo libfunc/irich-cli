@@ -1085,6 +1085,133 @@ mod relay_tests {
     }
 
     #[test]
+    fn replayed_received_turn_without_session_handoff_is_outcome_unknown() {
+        use crate::bridge::terminal::ProcessIdentity;
+
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::fixture(
+            &format!("http://{}", origin.local_addr().unwrap()),
+            root.path().to_owned(),
+        );
+        let state = StateDir::open(&profile).unwrap();
+        let client = BridgeClient::new(&profile, &state, None).unwrap();
+        let identity = DeviceIdentity {
+            id: journal::random_id().unwrap(),
+            secret: "fixture".to_owned(),
+        };
+        let examples: Value =
+            serde_json::from_str(include_str!("../../contracts/connected/examples.json")).unwrap();
+        let mut welcome = examples["bridge_welcome"]["payload"].clone();
+        welcome["pending"][0]["stage"] = json!("received");
+        let item: Pending = serde_json::from_value(welcome["pending"][0].clone()).unwrap();
+        let binding: RelayBinding = serde_json::from_value(welcome["bindings"][0].clone()).unwrap();
+        let mut receipt = examples["command_stage"].clone();
+        receipt["payload"]["stage"] = json!("received");
+
+        let process = ProcessIdentity::read(std::process::id()).unwrap();
+        let record: SessionRecord = serde_json::from_value(json!({
+            "version":journal::VERSION,"context":state.context,"owner":"managed","stage":"ready",
+            "binding":{
+                "device_id":identity.id,"agent_id":binding.agent_id,"chat_id":item.address.chat_id,
+                "session_id":item.address.session_id,"generation":1,"revision":1
+            },
+            "agent":{
+                "id":binding.agent_id,"alias":"fixture","name":"Fixture","workspace":root.path(),
+                "workspace_alias":"Fixture","mode":"custom","harness":"codex",
+                "binary":"/bin/false","revision":1
+            },
+            "source":{
+                "thread_id":"verified-thread","process":process,
+                "socket":{"path":"/fixture/source","locator":"/fixture/source","device":0,"inode":0}
+            },
+            "last_confirmed_position":0,"completed_command_ids":[]
+        }))
+        .unwrap();
+        let sessions = state.root.join("sessions");
+        journal::private_dir(&sessions).unwrap();
+        let dir = sessions.join(&item.address.session_id);
+        journal::private_dir(&dir).unwrap();
+        record.save(&dir.join("record.json")).unwrap();
+        let mut relay = RelayJournal::open(&state, &identity.id).unwrap();
+        let session = RelaySession {
+            address: item.address.clone(),
+            agent_id: binding.agent_id,
+            source_id: binding.source_id,
+        };
+        assert!(session.exact(&record, &identity.id));
+        assert!(record.source.as_ref().unwrap().process.is_live());
+        assert!(record.pending.is_none() && record.command_outcomes.is_empty());
+        relay
+            .sessions
+            .insert(item.address.session_id.clone(), session);
+        relay.commands.insert(
+            command_key(&item.address.session_id, &item.id),
+            CommandAddress {
+                address: item.address.clone(),
+                kind: item.kind.clone(),
+                source_id: item.source_id.clone(),
+                turn_id: item.turn_id.clone(),
+                request_id: None,
+            },
+        );
+        relay
+            .enqueue(Outgoing {
+                frame: serde_json::from_value(receipt.clone()).unwrap(),
+                position: None,
+            })
+            .unwrap();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = origin.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let hello = read(&mut ws);
+            write(
+                &mut ws,
+                hello["id"].as_str().unwrap(),
+                "bridge_welcome",
+                welcome,
+            );
+            assert_eq!(read(&mut ws), receipt);
+            let reconcile = read(&mut ws);
+            let id = reconcile["id"].as_str().unwrap();
+            write(
+                &mut ws,
+                id,
+                "event_receipt",
+                json!({"id":receipt["id"],"replay":true}),
+            );
+            write(&mut ws, id, "bridge_ready", json!({}));
+            write(
+                &mut ws,
+                id,
+                "error",
+                json!({"code":"connected_disabled","message":"disabled"}),
+            );
+            reconcile
+        });
+        assert_eq!(
+            client.run(identity).unwrap_err().code(),
+            "connected_disabled"
+        );
+        let reconcile = server.join().unwrap();
+        assert_eq!(reconcile["type"], "bridge_reconcile");
+        assert_eq!(
+            reconcile["payload"],
+            json!({
+                "commands":[{
+                    "id":item.id,"session_id":item.address.session_id,"generation":item.address.generation,
+                    "revision":item.address.revision,"source_id":item.source_id,"disposition":"outcome_unknown"
+                }],
+                "missing_sessions":[]
+            })
+        );
+    }
+
+    #[test]
     fn unacknowledged_events_replay_with_the_same_identity() {
         let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let directory = tempfile::tempdir().unwrap();

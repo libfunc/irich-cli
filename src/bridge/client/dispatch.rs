@@ -73,8 +73,20 @@ pub(in crate::bridge) fn drive(
                     .is_ok_and(|record| session.exact(&record, &journal.device))
         });
         let mut queued = journal.outbox.iter().any(|entry| {
-            entry.frame.payload["command_id"] == item.id
-                && entry.frame.address.as_ref() == Some(&item.address)
+            let frame = &entry.frame;
+            if frame.address.as_ref() != Some(&item.address) {
+                return false;
+            }
+            if item.kind == "turn" {
+                if frame.kind == "turn_result" {
+                    return item.turn_id.is_some() && frame.turn_id == item.turn_id;
+                }
+                // The transport receipt precedes the durable session handoff.
+                if frame.kind == "command_stage" && frame.payload["stage"] == "received" {
+                    return false;
+                }
+            }
+            frame.payload["command_id"] == item.id
         });
         if item.kind == "start_session" {
             // A transport receipt alone cannot prove that a native launch exists.
@@ -464,6 +476,7 @@ fn retained_turn(state: &StateDir, item: &Pending) -> bool {
             .as_ref()
             .is_some_and(|pending| pending.id == item.id)
             || record.command_outcomes.contains_key(&item.id)
+            || record.completed_command_ids.contains(&item.id)
     })
 }
 
