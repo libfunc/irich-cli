@@ -2,6 +2,66 @@
 
 `irich` runs Research SQL, works with versioned Datasets, and requests wallet history from the i.rich service. It uses the [public Research HTTP contract](contracts/README.md).
 
+## Long Tail · Wallet Position Liquidity
+
+[Run the demo wallet](https://i.rich/b/starter-wallet-liquidity/H5tzTVDig8TLqFwgrV6PF9pzXhCrR4NkVYWnqXQuWis8) · [Try another address](https://i.rich/b/starter-wallet-liquidity) · [Research guide](https://docs.i.rich/research/) · [Agent skills](https://github.com/libfunc/irich-skills)
+
+Which holding is large relative to the market it trades in? The Wallet Position Liquidity board compares each position in a public Solana wallet with the last 24 hours of volume in the pools observed for that token.
+
+### Try it in a minute
+
+1. Open the demo above. The board runs with a public address. You can also paste a different Solana address and choose **Run board**. No account, wallet connection or API key is required.
+2. Expand **Ranked Positions Table**. Sort by **Position / 24h pool volume** and check **Coverage**. Compare that order with **Position value**.
+3. Select a token to change the linked candlestick chart. Expand it to inspect the top pool’s daily price and volume. **Copy board link** lets a teammate run the comparison again. Live results can change.
+
+![The demo wallet on the i.rich board with its priced value and coverage](docs/long-tail/wallet.jpg)
+
+### One wallet, two different comparisons
+
+On 15 December 2026 at 23:23 UTC, the demo wallet had seven priced positions. Here are the two largest, using the data shown in the recording.
+
+| Token | Holding | Observed 24h volume | Holding / volume |
+| --- | ---: | ---: | ---: |
+| RENDER | $278.67 | $229,472.17 | 0.1214% |
+| Fartcoin | $235.92 | $647,632.87 | 0.0364% |
+
+The RENDER holding was about **18% larger** in dollars. Relative to observed daily volume, it was **3.3 times as large**. That makes RENDER worth a closer look even though neither position reached 1% of the sampled volume. This comparison cannot estimate slippage or show how much the wallet actually traded.
+
+![Ranked positions with a selected token and its linked pool](docs/long-tail/positions.jpg)
+
+### How CoinGecko API is used
+
+The hosted service reads Solana token pools from the [CoinGecko Onchain API](https://docs.coingecko.com/reference/top-pools-contract-address). For each mint it sums reported 24-hour USD volume across the first page of pools in the provider’s default ranking. The percentage is 100 times the USD value of the holding divided by that sum. Missing volume on a selected pool leaves the complete total unavailable. A missing or zero denominator never produces a zero ratio.
+
+The first page is a sample, so it can miss activity elsewhere. Selecting a row opens a different view of the data. [Pool OHLCV](https://docs.coingecko.com/reference/pool-ohlcv-contract-address) shows closed daily candles and trading volume for one linked pool. Gaps indicate missing observations.
+
+![Daily candles and volume for the selected Fartcoin pool](docs/long-tail/pool.jpg)
+
+Market data by [CoinGecko](https://www.coingecko.com/en/api) / [GeckoTerminal](https://www.geckoterminal.com/). Solana account reads via Helius.
+
+### How Solana is used
+
+i.rich reads native SOL and directly held SPL Token and Token-2022 balances on Solana mainnet. It groups token accounts by mint, values the quantities and matches each mint to Solana pools. The public board reads an address without asking for a signature. It covers direct holdings and does not claim to value every DeFi position.
+
+### What we built from 1 December 2026
+
+i.rich started as a wallet explorer. The Long Tail entry is a new analytics workflow built in December. We added wallet liquidity analysis, interactive Boards with linked pool charts, SQL Research, versioned Datasets and the CLI and agent bridge. This public repository contains the Rust client and wire contracts. The web app and API run at [i.rich](https://i.rich/). The server handles provider credentials.
+
+### Run the public client
+
+Install Rust 1.89 or later and Cargo. For authenticated commands, use a browser and your operating system’s credential store. The optional [environment example](.env.example) documents the profile directory override. The defaults work without an environment file.
+
+```sh
+git clone https://github.com/libfunc/irich-cli.git
+cd irich-cli
+cargo install --locked --path .
+irich --help
+irich login
+irich catalog schema wallet_liquidity --json
+```
+
+The schema command describes the fields and units available to the authorized client. Use the public board above to reproduce the visual comparison. Research results can be restricted by the source’s access policy.
+
 ## Installation and connection
 
 Install from this checkout with Rust and Cargo.
