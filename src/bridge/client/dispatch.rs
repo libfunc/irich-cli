@@ -213,6 +213,7 @@ pub(in crate::bridge) fn drive(
     }
     let (catalog_tx, catalog_rx) = mpsc::sync_channel(1);
     let mut next_catalog = Instant::now();
+    let mut catalog_running = false;
     let mut known_offers = BTreeSet::new();
     let (job_tx, job_rx) = mpsc::channel::<JobResult>();
     let mut jobs = BTreeSet::new();
@@ -220,7 +221,8 @@ pub(in crate::bridge) fn drive(
     tools.set_bindings(&bindings);
     loop {
         crate::check_interrupt()?;
-        if Instant::now() >= next_catalog {
+        if !catalog_running && Instant::now() >= next_catalog {
+            catalog_running = true;
             next_catalog = Instant::now() + Duration::from_secs(30);
             let state = client.state.clone();
             let catalog_tx = catalog_tx.clone();
@@ -229,6 +231,7 @@ pub(in crate::bridge) fn drive(
             });
         }
         if let Ok(catalog) = catalog_rx.try_recv() {
+            catalog_running = false;
             publish_catalog(client.state, journal, socket, catalog?, &mut known_offers)?;
         }
         for result in job_rx.try_iter() {
@@ -631,13 +634,16 @@ fn queue_catalog(
         let announcements: Vec<_> = agents.iter()
             .filter(|(agent, _)| current.get(&agent.id) == Some(&agent.revision)
                 && !journal.pending_agent(&agent.id)
-                && journal.acknowledged_agents.get(&agent.id).is_none_or(|known| *known < agent.revision))
-            .map(|(agent, cap)| json!({
+                && journal.acknowledged_agents.get(&agent.id).is_none_or(|known| *known <= agent.revision))
+            .filter_map(|(agent, cap)| {
+                let announcement = json!({
                 "id":agent.id,"name":agent.name,"harness":agent.harness,"version":cap.version.as_deref().unwrap_or("unavailable"),
                 "workspace_alias":agent.workspace_alias,"profile":agent.mode,"profile_revision":agent.revision.to_string(),
                 "capabilities":{"new":cap.new,"attach_live":cap.attach_live,"resume_same":cap.resume_same,"terminal":cap.terminal,
                     "correlate_turns":cap.correlate_turns,"approvals":cap.approvals,"interrupt":cap.interrupt,"profiles":cap.profiles},
-            })).collect();
+                });
+                (journal.acknowledged_catalog.get(&agent.id) != Some(&announcement)).then_some(announcement)
+            }).collect();
         if !announcements.is_empty() {
             let frame = Frame::new("agent_catalog", json!({"agents":announcements}))?;
             journal.enqueue(Outgoing {
@@ -1217,6 +1223,48 @@ mod tests {
             queue_catalog(&mut store, &current(3), &snapshot(3)).unwrap()[0].payload["agents"][0]["profile_revision"],
             "3"
         );
+    }
+
+    #[test]
+    fn catalog_republishes_availability_changes_at_the_same_profile_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile::fixture("http://127.0.0.1:1", temp.path().to_owned());
+        let state = StateDir::open(&profile).unwrap();
+        let mut store = RelayJournal::open(&state, &journal::random_id().unwrap()).unwrap();
+        let id = journal::random_id().unwrap();
+        let agent: AgentConfig = serde_json::from_value(json!({
+            "id":id,"alias":"fixture","name":"Fixture","workspace":temp.path(),
+            "workspace_alias":"Fixture","mode":"custom","harness":"codex","binary":"/bin/false","revision":1
+        })).unwrap();
+        let current = BTreeMap::from([(id.clone(), 1)]);
+        let offline = [(agent.clone(), Capabilities::default())];
+        let online = [(
+            agent,
+            Capabilities {
+                new: true,
+                terminal: true,
+                profiles: vec![ProfileMode::Custom],
+                ..Default::default()
+            },
+        )];
+        let publish = |store: &mut RelayJournal, snapshot: &[(AgentConfig, Capabilities)]| {
+            queue_catalog(store, &current, snapshot).unwrap()
+        };
+        let receipt = |store: &mut RelayJournal, frame: Frame| {
+            let ack = Frame::new("event_receipt", json!({"id":frame.id,"replay":false})).unwrap();
+            store.receipt(&state, &ack).unwrap();
+        };
+        let first = publish(&mut store, &offline).pop().unwrap();
+        assert!(publish(&mut store, &online).is_empty());
+        receipt(&mut store, first);
+        let recovered = publish(&mut store, &online)
+            .pop()
+            .expect("Recovered availability must be announced");
+        assert_eq!(recovered.payload["agents"][0]["profile_revision"], "1");
+        assert_eq!(recovered.payload["agents"][0]["capabilities"]["new"], true);
+        receipt(&mut store, recovered);
+        assert!(publish(&mut store, &online).is_empty());
+        assert!(!publish(&mut store, &offline).is_empty());
     }
 
     #[test]

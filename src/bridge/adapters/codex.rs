@@ -93,7 +93,7 @@ impl Adapter for Codex {
                 .push("Log in with Codex in the selected local profile.".into());
         }
         if cfg.mode == ProfileMode::Custom {
-            capabilities.attach_live = true;
+            capabilities.attach_live = capabilities.login == Some(true);
             capabilities.issues.push(
                 "Custom policy and queue support are checked on the selected conversation.".into(),
             );

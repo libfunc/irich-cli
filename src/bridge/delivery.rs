@@ -199,6 +199,8 @@ pub(super) struct RelayJournal {
     pub(super) outbox: Vec<Outgoing>,
     #[serde(default)]
     pub(super) acknowledged_agents: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub(super) acknowledged_catalog: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -253,6 +255,7 @@ impl RelayJournal {
             commands: BTreeMap::new(),
             outbox: Vec::new(),
             acknowledged_agents: BTreeMap::new(),
+            acknowledged_catalog: BTreeMap::new(),
         })
     }
 
@@ -330,9 +333,13 @@ impl RelayJournal {
         let retired = self.outbox.remove(index);
         match retired.frame.kind.as_str() {
             "agent_catalog" if acknowledged => {
-                for (id, revision) in catalog_revisions(&retired.frame) {
+                for (id, revision, announcement) in catalog_agents(&retired.frame) {
                     let known = self.acknowledged_agents.entry(id.to_owned()).or_default();
-                    *known = (*known).max(revision);
+                    if revision >= *known {
+                        *known = revision;
+                        self.acknowledged_catalog
+                            .insert(id.to_owned(), announcement.clone());
+                    }
                 }
             }
             "agent_removed"
@@ -345,6 +352,7 @@ impl RelayJournal {
                     }) =>
             {
                 self.acknowledged_agents.remove(agent);
+                self.acknowledged_catalog.remove(agent);
             }
             _ => {}
         }
@@ -355,7 +363,7 @@ impl RelayJournal {
         self.outbox
             .iter()
             .any(|entry| match entry.frame.kind.as_str() {
-                "agent_catalog" => catalog_revisions(&entry.frame).any(|(agent, _)| agent == id),
+                "agent_catalog" => catalog_agents(&entry.frame).any(|(agent, _, _)| agent == id),
                 "agent_removed" => entry.frame.payload["id"] == id,
                 _ => false,
             })
@@ -445,7 +453,7 @@ impl RelaySession {
     }
 }
 
-fn catalog_revisions(frame: &Frame) -> impl Iterator<Item = (&str, u64)> {
+fn catalog_agents(frame: &Frame) -> impl Iterator<Item = (&str, u64, &Value)> {
     frame.payload["agents"]
         .as_array()
         .into_iter()
@@ -454,6 +462,7 @@ fn catalog_revisions(frame: &Frame) -> impl Iterator<Item = (&str, u64)> {
             Some((
                 agent["id"].as_str()?,
                 super::client::counter(agent["profile_revision"].as_str()?)?,
+                agent,
             ))
         })
 }
