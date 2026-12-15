@@ -1,7 +1,10 @@
 mod codex;
 
 use serde::{Deserialize, Serialize};
-use std::{path::{Path, PathBuf}, sync::mpsc};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
 
 use crate::api::{Error, Result};
 
@@ -72,11 +75,19 @@ pub enum AdapterCommand {
 }
 
 pub enum AdapterEvent {
-    Started { turn_id: String },
-    Finished { turn_id: String, text: String, status: TurnStatus },
+    Started {
+        turn_id: String,
+    },
+    Finished {
+        turn_id: String,
+        text: String,
+        status: TurnStatus,
+    },
     Busy,
     OutcomeUnknown,
-    ReconnectRequired,
+    ReconnectRequired {
+        reason: Option<String>,
+    },
     Stopped,
 }
 
@@ -99,7 +110,13 @@ pub fn for_harness(harness: Harness) -> Result<&'static dyn Adapter> {
     match harness {
         Harness::Codex => Ok(&codex::Codex),
         Harness::ClaudeCode => Err(Error::new(
-            6, "adapter_unavailable", "Claude Code channel integration is unavailable.",
+            6,
+            "adapter_unavailable",
+            "Claude Code channel integration is unavailable.",
         )),
     }
+}
+
+pub fn runtime_dir() -> Result<tempfile::TempDir> {
+    codex::temp_dir()
 }

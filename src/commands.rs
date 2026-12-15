@@ -448,7 +448,13 @@ impl Cli {
         let profile = Profile::load(&self.profile, self.origin.as_deref())?;
         let value = match &self.command {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Command::Bridge(command) => return command.execute(&profile, self.ca_cert.as_deref(), self.json),
+            Command::Bridge(command) => {
+                return if self.json {
+                    command.execute_json(&profile, self.ca_cert.as_deref())
+                } else {
+                    command.execute(&profile, self.ca_cert.as_deref())
+                };
+            }
             Command::Profile { command } => {
                 if matches!(command, ProfileCommand::Set) {
                     if self.origin.is_none() {

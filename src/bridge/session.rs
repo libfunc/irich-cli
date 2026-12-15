@@ -1,9 +1,874 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc::TryRecvError,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crate::api::{Error, Result};
+
+use super::{
+    adapters::{self, AdapterCommand, AdapterEvent, LaunchSpec, LiveSession, Source, TurnStatus},
+    config::{AgentConfig, StateDir},
+    journal::{
+        self, Binding, CommandStage, ControlIdentity, JournalContext, Offer, Ownership,
+        PendingCommand, SessionRecord, Stage, VERSION,
+    },
+    terminal::{ProcessIdentity, SocketIdentity, owner_uid},
+};
+
+const MAX_CONTROL_FRAME: u64 = 2 * 1024 * 1024;
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(45);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+const OFFER_TTL: u64 = 600;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum SessionCommand {}
+pub enum SessionCommand {
+    Send {
+        id: String,
+        turn_id: String,
+        text: String,
+    },
+    Interrupt {
+        id: String,
+        turn_id: String,
+    },
+    Stop {
+        id: String,
+    },
+    Disconnect {
+        id: String,
+    },
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum SessionEvent {}
+pub enum SessionEvent {
+    Accepted {
+        id: String,
+    },
+    Started {
+        id: String,
+        turn_id: String,
+        harness_turn_id: String,
+    },
+    Completed {
+        id: String,
+        turn_id: String,
+        harness_turn_id: String,
+        text: String,
+        status: TurnStatus,
+    },
+    Busy {
+        id: String,
+    },
+    OutcomeUnknown {
+        id: String,
+    },
+    ReconnectRequired,
+    Stopped,
+    Disconnected,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Delivery {
+    pub position: u64,
+    pub event: SessionEvent,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Request {
+    version: u16,
+    context: JournalContext,
+    binding: Binding,
+    instance: String,
+    authorization: String,
+    #[serde(flatten)]
+    action: RequestAction,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RequestAction {
+    Inspect,
+    Dispatch { command: SessionCommand },
+    Poll { ack: u64 },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Reply {
+    Ready { instance: String, binding: Binding },
+    Event { event: SessionEvent },
+    Events { events: Vec<Delivery> },
+    Denied,
+}
+
+pub struct SessionHost {
+    pub record: SessionRecord,
+}
+
+impl SessionHost {
+    pub fn recover(record: SessionRecord) -> Result<Self> {
+        if !matches!(record.stage, Stage::Ready | Stage::ReconnectRequired)
+            || record.version != VERSION
+        {
+            return Err(reconnect());
+        }
+        let host = Self { record };
+        match host.request(RequestAction::Inspect)? {
+            Reply::Ready { instance, binding }
+                if instance == host.control()?.instance && binding == host.record.binding =>
+            {
+                Ok(host)
+            }
+            _ => Err(reconnect()),
+        }
+    }
+
+    pub fn dispatch(&self, command: SessionCommand) -> Result<SessionEvent> {
+        match self.request(RequestAction::Dispatch { command })? {
+            Reply::Event { event } => Ok(event),
+            _ => Err(Error::new(
+                6,
+                "local_command_rejected",
+                "The session rejected the local command.",
+            )),
+        }
+    }
+
+    fn control(&self) -> Result<&ControlIdentity> {
+        self.record.control.as_ref().ok_or_else(reconnect)
+    }
+
+    fn request(&self, action: RequestAction) -> Result<Reply> {
+        let control = self.control()?;
+        let (stream, _) = control.socket.connect(Some(&control.process))?;
+        let mut stream = timed(stream)?;
+        let authorization = self.record.authorization.as_ref().ok_or_else(reconnect)?;
+        write_frame(
+            &mut stream,
+            &Request {
+                version: VERSION,
+                context: self.record.context.clone(),
+                binding: self.record.binding.clone(),
+                instance: control.instance.clone(),
+                authorization: authorization.clone(),
+                action,
+            },
+        )?;
+        read_frame(&mut stream)
+    }
+}
+
+pub fn local_binding(agent: &AgentConfig) -> Result<Binding> {
+    Ok(Binding {
+        device_id: journal::random_id()?,
+        agent_id: agent.id.clone(),
+        generation: 1,
+        chat_id: journal::random_id()?,
+        session_id: journal::random_id()?,
+        revision: agent.revision,
+    })
+}
+
+impl StateDir {
+    pub fn share(&self, agent: &AgentConfig, path: &Path, thread: &str) -> Result<Offer> {
+        let source = adapters::for_harness(agent.harness)?.verify_source(agent, path, thread)?;
+        let folder = self.root.join("offers");
+        journal::private_dir(&folder)?;
+        let offer = Offer {
+            id: journal::random_id()?,
+            context: self.context.clone(),
+            agent_id: agent.id.clone(),
+            profile_revision: agent.revision,
+            expires_at: unix_now()? + OFFER_TTL,
+            source,
+        };
+        journal::save(&folder.join(format!("{}.json", offer.id)), &offer)?;
+        Ok(offer)
+    }
+
+    pub fn start(&self, agent: AgentConfig, binding: Binding) -> Result<SessionHost> {
+        self.launch(agent, binding, None)
+    }
+
+    pub fn consume_offer(&self, offer_id: &str, binding: Option<Binding>) -> Result<SessionHost> {
+        require_id(offer_id)?;
+        let folder = self.root.join("offers");
+        journal::private_dir(&folder)?;
+        let _lock = journal::lock(&folder.join("consume.lock"))?;
+        let path = folder.join(format!("{offer_id}.json"));
+        let offer: Offer = journal::read_optional(&path)?.ok_or_else(offer_unavailable)?;
+        if offer.id != offer_id || offer.context != self.context || offer.expires_at <= unix_now()?
+        {
+            return Err(offer_unavailable());
+        }
+        let agent = self.agent(&offer.source.agent.alias)?;
+        if agent.id != offer.agent_id || agent.revision != offer.profile_revision {
+            return Err(offer_unavailable());
+        }
+        let binding = match binding {
+            Some(binding) => binding,
+            None => local_binding(&agent)?,
+        };
+        let host = self.launch(agent, binding, Some(offer.source))?;
+        fs::remove_file(path).map_err(|_| Error::local("Could not retire the local offer."))?;
+        Ok(host)
+    }
+
+    fn launch(
+        &self,
+        agent: AgentConfig,
+        binding: Binding,
+        attachment: Option<adapters::AttachSpec>,
+    ) -> Result<SessionHost> {
+        if binding.agent_id != agent.id || binding.revision != agent.revision {
+            return Err(Error::new(
+                6,
+                "profile_changed",
+                "The selected local agent has changed.",
+            ));
+        }
+        let path = self.record_path(&binding.session_id)?;
+        let dir = path.parent().expect("session record has a directory");
+        let _lock = journal::lock(&dir.join("launch.lock"))?;
+        if path.exists() {
+            return Err(Error::new(
+                6,
+                "session_exists",
+                "The local session already has a record.",
+            ));
+        }
+        let record = SessionRecord {
+            version: VERSION,
+            context: self.context.clone(),
+            binding,
+            owner: if attachment.is_some() {
+                Ownership::External
+            } else {
+                Ownership::Managed
+            },
+            agent,
+            attachment,
+            stage: Stage::Starting,
+            control: None,
+            authorization: Some(journal::random_token::<32>()?),
+            source: None,
+            terminal: None,
+            last_confirmed_position: 0,
+            pending: None,
+            pending_approval: None,
+            completed_command_ids: Vec::new(),
+            reason: None,
+        };
+        record.save(&path)?;
+        let config = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| Error::local("No CLI configuration directory is available."))?;
+        let binary = std::env::current_exe()
+            .map_err(|_| Error::local("Could not resolve the CLI executable."))?;
+        let mut command = Command::new(binary);
+        command.env_clear().env("IRICH_CONFIG_DIR", config);
+        for key in [
+            "HOME",
+            "PATH",
+            "LANG",
+            "TERM",
+            "USER",
+            "LOGNAME",
+            "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        // SAFETY: setsid is async-signal-safe and does not access Rust runtime state.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
+            .args([
+                "--origin",
+                &self.context.origin,
+                "--profile",
+                &self.context.profile,
+                "bridge",
+                "session-worker",
+                &record.binding.session_id,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Error::local("Could not start the local session worker."))?;
+        let deadline = Instant::now() + PROCESS_TIMEOUT;
+        loop {
+            let record = SessionRecord::load(&path)?;
+            match record.stage {
+                Stage::Ready => return SessionHost::recover(record),
+                Stage::ReconnectRequired => {
+                    return Err(Error::new(
+                        6,
+                        "reconnect_required",
+                        record
+                            .reason
+                            .unwrap_or_else(|| "The local session requires verification.".into()),
+                    ));
+                }
+                _ => {}
+            }
+            if Instant::now() >= deadline || child.try_wait().ok().flatten().is_some() {
+                return Err(reconnect());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn record(&self, id: &str) -> Result<SessionRecord> {
+        let record = SessionRecord::load(&self.record_path(id)?)?;
+        if record.context != self.context || record.binding.session_id != id {
+            return Err(reconnect());
+        }
+        Ok(record)
+    }
+
+    pub fn session_records(&self) -> Result<Vec<SessionRecord>> {
+        let mut records = Vec::new();
+        for directory in journal::entries(&self.root.join("sessions"))? {
+            let path = directory.join("record.json");
+            if path.is_file() {
+                let record = SessionRecord::load(&path)?;
+                if record.context != self.context {
+                    return Err(reconnect());
+                }
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
+    pub fn offers(&self) -> Result<Vec<Offer>> {
+        let now = unix_now()?;
+        let agents = self.agents()?;
+        let mut offers = Vec::new();
+        for path in journal::entries(&self.root.join("offers"))? {
+            if path.extension().is_some_and(|ext| ext == "json")
+                && let Some(offer) = journal::read_optional::<Offer>(&path)?
+                && offer.context == self.context
+                && offer.expires_at > now
+                && agents.iter().any(|agent| {
+                    agent.id == offer.agent_id && agent.revision == offer.profile_revision
+                })
+            {
+                offers.push(offer);
+            }
+        }
+        Ok(offers)
+    }
+
+    fn record_path(&self, id: &str) -> Result<PathBuf> {
+        require_id(id)?;
+        let folder = self.root.join("sessions");
+        journal::private_dir(&folder)?;
+        let directory = folder.join(id);
+        journal::private_dir(&directory)?;
+        Ok(directory.join("record.json"))
+    }
+}
+
+pub fn worker(state: &StateDir, id: &str) -> Result<()> {
+    let path = state.record_path(id)?;
+    let _lock = journal::try_lock(&path.with_file_name("worker.lock"))?;
+    let mut record = state.record(id)?;
+    if record.stage != Stage::Starting || record.authorization.is_none() {
+        return Err(reconnect());
+    }
+    let result = run_worker(state, &path, &mut record);
+    if let Err(error) = &result {
+        record.reason = Some(error.message().to_owned());
+        record.stage = Stage::ReconnectRequired;
+        record.authorization = None;
+        record.control = None;
+        if let Some(pending) = &mut record.pending {
+            pending.stage = CommandStage::OutcomeUnknown;
+        }
+        record.save(&path)?;
+    }
+    result
+}
+
+fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Result<()> {
+    let runtime = adapters::runtime_dir()?;
+    let socket_path = runtime.path().join("session.sock");
+    let listener = UnixListener::bind(&socket_path)
+        .map_err(|_| Error::local("Could not open a private local session socket."))?;
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+        .map_err(|_| Error::local("Could not restrict the local session socket."))?;
+    listener.set_nonblocking(true).map_err(|_| reconnect())?;
+    let control = ControlIdentity {
+        socket: SocketIdentity::read(&socket_path)?,
+        process: ProcessIdentity::read(std::process::id())?,
+        instance: journal::random_id()?,
+    };
+
+    let adapter = adapters::for_harness(record.agent.harness)?;
+    let _claim;
+    let live = match record.attachment.clone() {
+        Some(spec) => {
+            _claim = Some(claim_source(&spec.source)?);
+            adapter.connect(spec)?
+        }
+        None => {
+            let live = adapter.start(LaunchSpec {
+                agent: record.agent.clone(),
+                runtime_dir: runtime.path().to_owned(),
+                private_state: state
+                    .root
+                    .parent()
+                    .and_then(Path::parent)
+                    .expect("CLI configuration root")
+                    .to_owned(),
+                model: None,
+            })?;
+            _claim = Some(claim_source(&live.source)?);
+            live
+        }
+    };
+    record.stage = Stage::Ready;
+    record.source = Some(live.source.clone());
+    record.terminal = live.terminal.clone();
+    record.control = Some(control);
+    record.save(path)?;
+
+    let mut active = Worker {
+        live,
+        events: VecDeque::new(),
+        closing: false,
+        adapter_ended: false,
+    };
+    loop {
+        active.drain(record, path)?;
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = active.client(stream, state, record, path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return Err(reconnect()),
+        }
+        if active.closing && active.adapter_ended {
+            record.authorization = None;
+            record.control = None;
+            record.save(path)?;
+            if record.stage != Stage::Stopped
+                && record
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.is_live())
+            {
+                // Keep the Screen socket and App Server locator for an already running terminal.
+                let _ = runtime.keep();
+                let _ = fs::remove_file(&socket_path);
+            }
+            return Ok(());
+        }
+    }
+}
+
+struct Worker {
+    live: LiveSession,
+    events: VecDeque<Delivery>,
+    closing: bool,
+    adapter_ended: bool,
+}
+
+impl Worker {
+    fn client(
+        &mut self,
+        stream: UnixStream,
+        state: &StateDir,
+        record: &mut SessionRecord,
+        path: &Path,
+    ) -> Result<()> {
+        ProcessIdentity::peer(&stream)?;
+        let mut stream = timed(stream)?;
+        let request: Request = read_frame(&mut stream)?;
+        let reply = if request.version != VERSION
+            || request.context != record.context
+            || request.binding != record.binding
+            || record
+                .control
+                .as_ref()
+                .is_none_or(|control| control.instance != request.instance)
+            || record.authorization.as_deref() != Some(&request.authorization)
+        {
+            Reply::Denied
+        } else {
+            match request.action {
+                RequestAction::Inspect => Reply::Ready {
+                    instance: request.instance,
+                    binding: request.binding,
+                },
+                RequestAction::Dispatch { command } => {
+                    let lifecycle = matches!(
+                        command,
+                        SessionCommand::Stop { .. } | SessionCommand::Disconnect { .. }
+                    );
+                    let current = state.agent(&record.agent.alias).is_ok_and(|agent| {
+                        agent.id == record.agent.id && agent.revision == record.agent.revision
+                    });
+                    if !current && !lifecycle {
+                        Reply::Denied
+                    } else {
+                        match self.dispatch(command, record, path) {
+                            Ok(event) => Reply::Event { event },
+                            Err(_) => Reply::Denied,
+                        }
+                    }
+                }
+                RequestAction::Poll { ack } => match self.ack(ack, record, path) {
+                    Ok(()) => Reply::Events {
+                        events: self.events.iter().cloned().collect(),
+                    },
+                    Err(_) => Reply::Denied,
+                },
+            }
+        };
+        write_frame(&mut stream, &reply)
+    }
+
+    fn dispatch(
+        &mut self,
+        command: SessionCommand,
+        record: &mut SessionRecord,
+        path: &Path,
+    ) -> Result<SessionEvent> {
+        match command {
+            SessionCommand::Send { id, turn_id, text } => {
+                require_id(&id)?;
+                require_id(&turn_id)?;
+                if text.trim().is_empty()
+                    || text.len() > 32 * 1024
+                    || record.stage != Stage::Ready
+                    || self.closing
+                    || record.completed_command_ids.contains(&id)
+                {
+                    return Err(reconnect());
+                }
+                if let Some(pending) = &record.pending {
+                    return Ok(
+                        if pending.id == id && pending.stage == CommandStage::OutcomeUnknown {
+                            SessionEvent::OutcomeUnknown { id }
+                        } else {
+                            SessionEvent::Busy { id }
+                        },
+                    );
+                }
+                record.pending = Some(PendingCommand {
+                    id: id.clone(),
+                    turn_id,
+                    stage: CommandStage::Sending,
+                    harness_turn_id: None,
+                });
+                record.save(path)?;
+                if self
+                    .live
+                    .commands
+                    .try_send(AdapterCommand::Send {
+                        command_id: id.clone(),
+                        text,
+                    })
+                    .is_err()
+                {
+                    self.unknown(record, path)?;
+                    return Ok(SessionEvent::OutcomeUnknown { id });
+                }
+                Ok(SessionEvent::Accepted { id })
+            }
+            SessionCommand::Interrupt { id, turn_id } => {
+                require_id(&id)?;
+                let turn = record
+                    .pending
+                    .as_ref()
+                    .filter(|pending| {
+                        pending.turn_id == turn_id && pending.stage == CommandStage::Accepted
+                    })
+                    .and_then(|pending| pending.harness_turn_id.clone())
+                    .ok_or_else(reconnect)?;
+                if self.closing {
+                    return Err(reconnect());
+                }
+                self.live
+                    .commands
+                    .try_send(AdapterCommand::Interrupt { turn_id: turn })
+                    .map_err(|_| reconnect())?;
+                Ok(SessionEvent::Accepted { id })
+            }
+            SessionCommand::Stop { id } if record.owner == Ownership::Managed => {
+                require_id(&id)?;
+                if self.closing {
+                    return Err(reconnect());
+                }
+                self.closing = true;
+                self.live
+                    .commands
+                    .try_send(AdapterCommand::Stop)
+                    .map_err(|_| reconnect())?;
+                Ok(SessionEvent::Accepted { id })
+            }
+            SessionCommand::Disconnect { id } if record.owner == Ownership::External => {
+                require_id(&id)?;
+                record.stage = Stage::Disconnected;
+                record.authorization = None;
+                if let Some(pending) = &mut record.pending {
+                    pending.stage = CommandStage::OutcomeUnknown;
+                }
+                record.save(path)?;
+                self.closing = true;
+                let _ = self.live.commands.try_send(AdapterCommand::Disconnect);
+                Ok(SessionEvent::Disconnected)
+            }
+            _ => Err(reconnect()),
+        }
+    }
+
+    fn push(&mut self, record: &SessionRecord, event: SessionEvent) {
+        let position = self
+            .events
+            .back()
+            .map_or(record.last_confirmed_position, |event| event.position)
+            + 1;
+        self.events.push_back(Delivery { position, event });
+    }
+
+    fn ack(&mut self, ack: u64, record: &mut SessionRecord, path: &Path) -> Result<()> {
+        if ack <= record.last_confirmed_position {
+            return Ok(());
+        }
+        if self.events.back().is_none_or(|last| ack > last.position) {
+            return Err(reconnect());
+        }
+        while self
+            .events
+            .front()
+            .is_some_and(|event| event.position <= ack)
+        {
+            if let Some(Delivery {
+                event: SessionEvent::Completed { id, .. } | SessionEvent::Busy { id },
+                ..
+            }) = self.events.pop_front()
+            {
+                record.completed_command_ids.push(id);
+                record.pending = None;
+            }
+        }
+        record.last_confirmed_position = ack;
+        record.save(path)
+    }
+
+    fn unknown(&mut self, record: &mut SessionRecord, path: &Path) -> Result<()> {
+        if let Some(pending) = &mut record.pending {
+            if pending.stage != CommandStage::OutcomeUnknown {
+                pending.stage = CommandStage::OutcomeUnknown;
+                let id = pending.id.clone();
+                record.save(path)?;
+                self.push(record, SessionEvent::OutcomeUnknown { id });
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, record: &mut SessionRecord, path: &Path) -> Result<()> {
+        if self.adapter_ended {
+            return Ok(());
+        }
+        loop {
+            match self.live.events.try_recv() {
+                Ok(AdapterEvent::Started { turn_id }) => {
+                    if let Some(pending) = record
+                        .pending
+                        .as_mut()
+                        .filter(|pending| pending.stage == CommandStage::Sending)
+                    {
+                        pending.stage = CommandStage::Accepted;
+                        pending.harness_turn_id = Some(turn_id.clone());
+                        let id = pending.id.clone();
+                        let remote_turn = pending.turn_id.clone();
+                        record.save(path)?;
+                        self.push(
+                            record,
+                            SessionEvent::Started {
+                                id,
+                                turn_id: remote_turn,
+                                harness_turn_id: turn_id,
+                            },
+                        );
+                    }
+                }
+                Ok(AdapterEvent::Finished {
+                    turn_id,
+                    text,
+                    status,
+                }) => {
+                    if let Some(pending) = record.pending.as_ref().filter(|pending| {
+                        pending.harness_turn_id.as_deref() == Some(&turn_id)
+                            && pending.stage == CommandStage::Accepted
+                    }) {
+                        self.push(
+                            record,
+                            SessionEvent::Completed {
+                                id: pending.id.clone(),
+                                turn_id: pending.turn_id.clone(),
+                                harness_turn_id: turn_id,
+                                text,
+                                status,
+                            },
+                        );
+                    }
+                }
+                Ok(AdapterEvent::Busy) => {
+                    if let Some(pending) = &record.pending {
+                        self.push(
+                            record,
+                            SessionEvent::Busy {
+                                id: pending.id.clone(),
+                            },
+                        );
+                    }
+                }
+                Ok(AdapterEvent::OutcomeUnknown) => self.unknown(record, path)?,
+                Ok(AdapterEvent::ReconnectRequired { reason }) => {
+                    if reason.is_some() {
+                        record.reason = reason;
+                    }
+                    record.stage = Stage::ReconnectRequired;
+                    record.save(path)?;
+                    self.push(record, SessionEvent::ReconnectRequired);
+                }
+                Ok(AdapterEvent::Stopped) => {
+                    self.unknown(record, path)?;
+                    record.stage = Stage::Stopped;
+                    record.save(path)?;
+                    self.push(record, SessionEvent::Stopped);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if record.stage == Stage::Ready {
+                        self.unknown(record, path)?;
+                        record.stage = Stage::ReconnectRequired;
+                        record.save(path)?;
+                        self.push(record, SessionEvent::ReconnectRequired);
+                    }
+                    self.adapter_ended = true;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn require_id(id: &str) -> Result<()> {
+    if !journal::valid_id(id) {
+        return Err(Error::usage("Provide a valid local identifier."));
+    }
+    Ok(())
+}
+
+fn timed(stream: UnixStream) -> Result<UnixStream> {
+    stream
+        .set_read_timeout(Some(CONTROL_TIMEOUT))
+        .map_err(|_| reconnect())?;
+    stream
+        .set_write_timeout(Some(CONTROL_TIMEOUT))
+        .map_err(|_| reconnect())?;
+    Ok(stream)
+}
+
+fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
+    let mut bytes = Vec::new();
+    BufReader::new(stream.take(MAX_CONTROL_FRAME + 1))
+        .read_until(b'\n', &mut bytes)
+        .map_err(|_| reconnect())?;
+    if bytes.len() as u64 > MAX_CONTROL_FRAME || bytes.last() != Some(&b'\n') {
+        return Err(reconnect());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| reconnect())
+}
+
+fn write_frame(stream: &mut UnixStream, value: &impl Serialize) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(|_| reconnect())?;
+    if bytes.len() as u64 >= MAX_CONTROL_FRAME {
+        return Err(reconnect());
+    }
+    bytes.push(b'\n');
+    stream.write_all(&bytes).map_err(|_| reconnect())
+}
+
+fn claim_source(source: &Source) -> Result<File> {
+    let root = Path::new("/tmp")
+        .canonicalize()
+        .map_err(|_| reconnect())?
+        .join(format!("irich-sources-{}", owner_uid()));
+    journal::private_dir(&root)?;
+    let key = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(&source.socket.path, &source.process, &source.thread_id,))
+                .map_err(|_| reconnect())?
+        )
+    );
+    journal::try_lock(&root.join(format!("{key}.lock"))).map_err(|_| {
+        Error::new(
+            6,
+            "session_busy",
+            "Another local session already holds this Codex conversation.",
+        )
+    })
+}
+
+fn reconnect() -> Error {
+    Error::new(
+        6,
+        "reconnect_required",
+        "The local session could not be verified.",
+    )
+}
+
+fn offer_unavailable() -> Error {
+    Error::new(
+        5,
+        "offer_unavailable",
+        "The local offer is unavailable. Verify and share the conversation again.",
+    )
+}
+
+fn unix_now() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| Error::local("The local clock is unavailable."))
+}

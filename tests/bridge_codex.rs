@@ -5,7 +5,9 @@ use std::{path::Path, process::Command};
 
 fn bridge(config: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_irich"));
-    command.env("IRICH_CONFIG_DIR", config).args(["--json", "bridge"]);
+    command
+        .env("IRICH_CONFIG_DIR", config)
+        .args(["--json", "bridge"]);
     command
 }
 
@@ -15,19 +17,34 @@ fn agent_alias_survives_config_updates_and_origins_do_not_share_settings() {
     let workspace = tempfile::tempdir().unwrap();
     let executable = env!("CARGO_BIN_EXE_irich");
     let created = bridge(config.path())
-        .args(["agent", "add", "research", "--harness", "codex", "--workspace"])
+        .args([
+            "agent",
+            "add",
+            "research",
+            "--harness",
+            "codex",
+            "--workspace",
+        ])
         .arg(workspace.path())
         .args(["--binary", executable, "--profile-mode", "custom"])
         .output()
         .unwrap();
-    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
     let created: Value = serde_json::from_slice(&created.stdout).unwrap();
 
     let updated = bridge(config.path())
         .args(["agent", "update", "research", "--name", "Research Lab"])
         .output()
         .unwrap();
-    assert!(updated.status.success(), "{}", String::from_utf8_lossy(&updated.stderr));
+    assert!(
+        updated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&updated.stderr)
+    );
     let updated: Value = serde_json::from_slice(&updated.stdout).unwrap();
     assert_eq!(created["id"], updated["id"]);
     assert_eq!(updated["name"], "Research Lab");
@@ -36,6 +53,534 @@ fn agent_alias_survives_config_updates_and_origins_do_not_share_settings() {
         .args(["--origin", "https://example.com", "agent", "list"])
         .output()
         .unwrap();
-    assert!(other.status.success(), "{}", String::from_utf8_lossy(&other.stderr));
-    assert_eq!(serde_json::from_slice::<Value>(&other.stdout).unwrap()["items"], serde_json::json!([]));
+    assert!(
+        other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&other.stdout).unwrap()["items"],
+        serde_json::json!([])
+    );
+}
+
+mod codex {
+    use super::{Value, bridge};
+    use serde_json::json;
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Write},
+        os::unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
+        path::{Path, PathBuf},
+        process::Output,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+    use tungstenite::Message;
+
+    const REQUESTED: &str = "requested-thread";
+    const LOCAL: &str = "foreign-turn";
+    const REMOTE: &str = "verified-remote-turn";
+    const COMMAND: &str = "AAAAAAAAAAAAAAAAAAAAAQ";
+    const TURN: &str = "AAAAAAAAAAAAAAAAAAAAAg";
+
+    struct App {
+        root: tempfile::TempDir,
+        socket: PathBuf,
+        home: PathBuf,
+        stop: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<Value>>>,
+        accept: Option<thread::JoinHandle<()>>,
+    }
+
+    impl App {
+        fn spawn(lose_start: bool, auto_start: bool) -> Self {
+            let root = tempfile::Builder::new()
+                .prefix("ic-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+                .unwrap();
+            let root_path = root.path().canonicalize().unwrap();
+            let home = root_path.join("codex");
+            fs::create_dir(&home).unwrap();
+            let socket = root_path.join("app.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let accept = {
+                let (stop, calls, home) = (stop.clone(), calls.clone(), home.clone());
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Ok((stream, _)) = listener.accept() {
+                            let (calls, home, stop) = (calls.clone(), home.clone(), stop.clone());
+                            thread::spawn(move || {
+                                serve(stream, &home, &calls, &stop, lose_start, auto_start)
+                            });
+                        } else {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                })
+            };
+            Self {
+                root,
+                socket,
+                home,
+                stop,
+                calls,
+                accept: Some(accept),
+            }
+        }
+
+        fn killed(&self) -> bool {
+            // A new connection must still reach the original listener after bridge disconnect.
+            UnixStream::connect(&self.socket).is_err()
+        }
+    }
+
+    impl Drop for App {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.accept.take().unwrap().join().unwrap();
+        }
+    }
+
+    fn serve(
+        stream: UnixStream,
+        home: &Path,
+        calls: &Mutex<Vec<Value>>,
+        stop: &AtomicBool,
+        lose_start: bool,
+        auto_start: bool,
+    ) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let Ok(mut ws) = tungstenite::accept(stream) else {
+            return;
+        };
+        ws.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        while !stop.load(Ordering::Relaxed) {
+            let request: Value = match ws.read() {
+                Ok(Message::Text(text)) => serde_json::from_str(&text).unwrap(),
+                Err(tungstenite::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                _ => return,
+            };
+            let method = request["method"].as_str().unwrap();
+            calls.lock().unwrap().push(request.clone());
+            let to_send = match method {
+                "initialize" => json!({"userAgent":"irich-bridge/0.177.4 (Test)","codexHome":home}),
+                "initialized" => continue,
+                "account/read" => json!({"requiresOpenaiAuth":true,"account":{"type":"apiKey"}}),
+                "thread/loaded/list" => json!({"data":["discard",REQUESTED],"nextCursor":null}),
+                "thread/read" => {
+                    assert_eq!(request["params"]["includeTurns"], false);
+                    json!({"thread":{"id":request["params"]["threadId"],"ephemeral":false,"status":{"type":"idle"}}})
+                }
+                "thread/resume" => {
+                    assert_eq!(request["params"]["excludeTurns"], true);
+                    json!({
+                        "thread":{"id":request["params"]["threadId"]},"model":"fixture-model",
+                        "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
+                    })
+                }
+                "thread/queue/list" => json!({"data":[],"nextCursor":null}),
+                "thread/queue/delete" => json!({"deleted":false}),
+                "thread/queue/add" => {
+                    json!({"queuedSubmission":{"id":"queued","clientUserMessageId":request["params"]["clientUserMessageId"]}})
+                }
+                "thread/queue/start" => {
+                    assert_eq!(request["params"]["queuedSubmissionId"], "queued");
+                    if lose_start {
+                        return;
+                    }
+                    let notifications = [
+                        event(
+                            "turn/started",
+                            json!({"threadId":REQUESTED,"turn":{"id":REMOTE,"status":"inProgress"}}),
+                        ),
+                        event(
+                            "item/agentMessage/delta",
+                            json!({"threadId":REQUESTED,"turnId":LOCAL,"itemId":"bad","delta":"foreign"}),
+                        ),
+                        event(
+                            "item/agentMessage/delta",
+                            json!({"threadId":"discard","turnId":REMOTE,"itemId":"bad","delta":"other thread"}),
+                        ),
+                        event(
+                            "item/agentMessage/delta",
+                            json!({"threadId":REQUESTED,"turnId":REMOTE,"itemId":"answer","delta":"early "}),
+                        ),
+                        event(
+                            "item/completed",
+                            json!({"threadId":REQUESTED,"turnId":REMOTE,"item":{"id":"input","type":"userMessage","clientId":COMMAND,"content":[{"type":"text","text":"private input"}]}}),
+                        ),
+                    ];
+                    for notification in notifications {
+                        ws.send(Message::text(notification.to_string())).unwrap();
+                    }
+                    json!({"turn":{"id":REMOTE,"status":"inProgress"}})
+                }
+                _ => panic!("Unexpected RPC {method}"),
+            };
+            let reply = if auto_start && method == "thread/queue/start" {
+                json!({"id":request["id"],"error":{"code":-32600,"message":"fixture TUI already began queued message"}})
+            } else {
+                json!({"id":request["id"],"result":to_send})
+            };
+            ws.send(Message::text(reply.to_string())).unwrap();
+            if method == "thread/queue/start" {
+                for notification in [
+                    event(
+                        "item/agentMessage/delta",
+                        json!({"threadId":REQUESTED,"turnId":REMOTE,"itemId":"answer","delta":"reply"}),
+                    ),
+                    event(
+                        "item/reasoning/textDelta",
+                        json!({"threadId":REQUESTED,"turnId":REMOTE,"delta":"private chain"}),
+                    ),
+                    event(
+                        "turn/completed",
+                        json!({"threadId":REQUESTED,"turn":{"id":LOCAL,"status":"completed"}}),
+                    ),
+                    event(
+                        "turn/completed",
+                        json!({"threadId":REQUESTED,"turn":{"id":REMOTE,"status":"completed"}}),
+                    ),
+                ] {
+                    ws.send(Message::text(notification.to_string())).unwrap();
+                }
+            }
+        }
+    }
+
+    fn event(method: &str, params: Value) -> Value {
+        json!({ "method":method,"params":params })
+    }
+
+    fn success(output: Output) -> Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn error(output: Output) -> Value {
+        assert!(
+            !output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        serde_json::from_slice(&output.stderr).unwrap()
+    }
+
+    fn add(config: &Path, workspace: &Path, home: &Path) {
+        success(
+            bridge(config)
+                .args([
+                    "agent",
+                    "add",
+                    "research",
+                    "--harness",
+                    "codex",
+                    "--workspace",
+                ])
+                .arg(workspace)
+                .args([
+                    "--binary",
+                    env!("CARGO_BIN_EXE_irich"),
+                    "--profile-mode",
+                    "custom",
+                    "--codex-home",
+                ])
+                .arg(home)
+                .output()
+                .unwrap(),
+        );
+    }
+
+    fn share(config: &Path, path: &Path, thread: &str) -> Output {
+        bridge(config)
+            .args([
+                "share", "--agent", "research", "--thread", thread, "--socket",
+            ])
+            .arg(path)
+            .output()
+            .unwrap()
+    }
+
+    fn record_path(config: &Path, session: &str) -> PathBuf {
+        let profile = fs::read_dir(config.join("bridge"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        profile.join("sessions").join(session).join("record.json")
+    }
+
+    fn record(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn request(record: &Value, mut payload: Value) -> Value {
+        payload["version"] = record["version"].clone();
+        payload["context"] = record["context"].clone();
+        payload["binding"] = record["binding"].clone();
+        payload["instance"] = record["control"]["instance"].clone();
+        payload["authorization"] = record["authorization"].clone();
+        let socket = record["control"]["socket"]["path"].as_str().unwrap();
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        writeln!(stream, "{payload}").unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    fn poll_until(record: &Value, expected: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = request(record, json!({"type":"poll","ack":0}));
+            assert_eq!(events["type"], "events");
+            if events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["event"]["type"] == expected)
+            {
+                return events;
+            }
+            assert!(Instant::now() < deadline, "Missing {expected} in {events}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn exact_attachment_filters_early_events_and_leaves_external_server_alive() {
+        assert_exact_attachment(false);
+    }
+
+    #[test]
+    fn tui_can_win_start_without_duplicating_the_remote_turn() {
+        assert_exact_attachment(true);
+    }
+
+    fn assert_exact_attachment(auto_start: bool) {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let external = App::spawn(false, auto_start);
+        add(config.path(), workspace.path(), &external.home);
+        let offer = success(share(config.path(), &external.socket, REQUESTED));
+        assert!(offer.get("thread_id").is_none() && offer.get("socket").is_none());
+        let offer_id = offer["id"].as_str().unwrap();
+        let attached = success(
+            bridge(config.path())
+                .args(["connect", offer_id])
+                .output()
+                .unwrap(),
+        );
+        let session_id = attached["session_id"].as_str().unwrap();
+        let path = record_path(config.path(), session_id);
+        let attached = record(&path);
+        assert_eq!(attached["source"]["thread_id"], REQUESTED);
+        assert_eq!(attached["source"]["profile"]["inherited"], true);
+        assert_eq!(
+            error(
+                bridge(config.path())
+                    .args(["connect", offer_id])
+                    .output()
+                    .unwrap()
+            )["code"],
+            "offer_unavailable"
+        );
+        let second = success(share(config.path(), &external.socket, REQUESTED));
+        assert_eq!(
+            error(
+                bridge(config.path())
+                    .args(["connect", second["id"].as_str().unwrap()])
+                    .output()
+                    .unwrap()
+            )["code"],
+            "reconnect_required"
+        );
+        assert_eq!(
+            error(
+                bridge(config.path())
+                    .args(["stop", session_id])
+                    .output()
+                    .unwrap()
+            )["code"],
+            "local_command_rejected"
+        );
+
+        let mut wrong_profile = attached.clone();
+        wrong_profile["context"]["profile"] = "other".into();
+        assert_eq!(
+            request(&wrong_profile, json!({"type":"inspect"}))["type"],
+            "denied"
+        );
+        let submitted = request(
+            &attached,
+            json!({
+                "type":"dispatch","command":{"type":"send","id":COMMAND,"turn_id":TURN,"text":"private question"}
+            }),
+        );
+        assert_eq!(submitted["event"]["type"], "accepted");
+        let first = poll_until(&attached, "completed");
+        let second = poll_until(&attached, "completed");
+        assert_eq!(first, second);
+        let events = first["events"].as_array().unwrap();
+        let forwarded_turns: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                (event["event"]["type"] == "completed")
+                    .then(|| event["event"]["harness_turn_id"].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(forwarded_turns, [REMOTE]);
+        assert_eq!(events.last().unwrap()["event"]["text"], "early reply");
+        assert_eq!(
+            request(
+                &attached,
+                json!({"type":"poll","ack":events.last().unwrap()["position"]})
+            )["events"],
+            json!([])
+        );
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("private question")
+        );
+        assert!(!fs::read_to_string(&path).unwrap().contains("early reply"));
+        let stopped = success(
+            bridge(config.path())
+                .args(["disconnect", session_id])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(stopped["state"], "disconnected");
+        assert!(!external.killed());
+        assert_eq!(
+            external
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["method"] == "thread/resume")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lost_start_receipt_stays_unknown_without_replay() {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let external = App::spawn(true, false);
+        add(config.path(), workspace.path(), &external.home);
+        let offer = success(share(config.path(), &external.socket, REQUESTED));
+        let attached = success(
+            bridge(config.path())
+                .args(["connect", offer["id"].as_str().unwrap()])
+                .output()
+                .unwrap(),
+        );
+        let id = attached["session_id"].as_str().unwrap();
+        let path = record_path(config.path(), id);
+        let attached = record(&path);
+        let send = json!({"type":"dispatch","command":{"type":"send","id":COMMAND,"turn_id":TURN,"text":"never replay"}});
+        assert_eq!(
+            request(&attached, send.clone())["event"]["type"],
+            "accepted"
+        );
+        poll_until(&attached, "outcome_unknown");
+        assert_eq!(record(&path)["pending"]["stage"], "outcome_unknown");
+        assert_eq!(request(&attached, send)["type"], "denied");
+        // A newly invoked CLI observes the stopped adapter and the same pending command.
+        let current = success(bridge(config.path()).arg("status").output().unwrap());
+        assert_eq!(current["sessions"][0]["state"], "reconnect_required");
+        assert_eq!(current["sessions"][0]["outcome_unknown"], true);
+        assert_eq!(
+            external
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["method"] == "thread/queue/start")
+                .count(),
+            1
+        );
+        let disconnected = success(
+            bridge(config.path())
+                .args(["disconnect", id])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(disconnected["state"], "disconnected");
+        assert!(!external.killed());
+    }
+
+    #[test]
+    fn selection_rejects_wrong_profile_and_replaced_socket() {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let app = App::spawn(false, false);
+        let bad_home = app.root.path().join("other");
+        fs::create_dir(&bad_home).unwrap();
+        add(config.path(), workspace.path(), &bad_home);
+        assert_eq!(
+            error(share(config.path(), &app.socket, REQUESTED))["code"],
+            "profile_unverified"
+        );
+        success(
+            bridge(config.path())
+                .args(["agent", "update", "research", "--codex-home"])
+                .arg(&app.home)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            error(share(config.path(), &app.socket, "missing"))["code"],
+            "reconnect_required"
+        );
+        let offer = success(share(config.path(), &app.socket, REQUESTED));
+        fs::remove_file(&app.socket).unwrap();
+        let replacement = UnixListener::bind(&app.socket).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        assert_eq!(
+            error(
+                bridge(config.path())
+                    .args(["connect", offer["id"].as_str().unwrap()])
+                    .output()
+                    .unwrap()
+            )["code"],
+            "reconnect_required"
+        );
+        assert_eq!(
+            replacement.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }

@@ -5,10 +5,21 @@ mod session;
 mod terminal;
 
 use clap::{Args, Subcommand};
-use std::path::{Path, PathBuf};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
 
-use crate::{api::Result, auth::Profile};
-use config::{AgentOptions, AgentUpdate};
+use crate::{
+    api::{Error, Result},
+    auth::Profile,
+    commands::print_result,
+};
+use config::{AgentOptions, AgentUpdate, Harness, StateDir};
+use journal::{Offer, SessionRecord, Stage};
+use session::{SessionCommand, SessionHost};
 
 #[derive(Args)]
 pub struct BridgeCommand {
@@ -41,6 +52,17 @@ enum Action {
     Status,
     /// Enter or re-enter a detached local terminal.
     Attach { session_id: String },
+    /// Start a new local conversation and its detached terminal.
+    Start {
+        #[arg(long)]
+        agent: String,
+    },
+    /// Connect a locally shared conversation without granting any website access.
+    Connect { offer_id: String },
+    /// Stop a session and the terminal owned by its worker.
+    Stop { session_id: String },
+    /// Disconnect a session while leaving its external conversation running.
+    Disconnect { session_id: String },
     #[command(hide = true)]
     SessionWorker { session_id: String },
 }
@@ -54,7 +76,176 @@ enum AgentCommand {
 }
 
 impl BridgeCommand {
-    pub fn execute(&self, profile: &Profile, ca_cert: Option<&Path>, json: bool) -> Result<()> {
-        todo!()
+    pub fn execute(&self, profile: &Profile, ca_cert: Option<&Path>) -> Result<()> {
+        self.execute_local(profile, ca_cert, false)
     }
+
+    pub fn execute_json(&self, profile: &Profile, ca_cert: Option<&Path>) -> Result<()> {
+        self.execute_local(profile, ca_cert, true)
+    }
+
+    fn execute_local(
+        &self,
+        profile: &Profile,
+        _ca_cert: Option<&Path>,
+        machine: bool,
+    ) -> Result<()> {
+        let state = StateDir::open(profile)?;
+        let value = match &self.action {
+            Action::Doctor { agent } => doctor(&state, agent.as_deref())?,
+            Action::Agent { command } => match command {
+                AgentCommand::Add(options) => state.add(options)?.summary(),
+                AgentCommand::Update(options) => state.update(options)?.summary(),
+                AgentCommand::Remove { alias } => state.remove(alias)?.summary(),
+                AgentCommand::List => {
+                    json!({ "items":state.agents()?.iter().map(|agent| agent.summary()).collect::<Vec<_>>() })
+                }
+            },
+            Action::Share {
+                agent,
+                thread,
+                socket,
+            } => {
+                let offer = state.share(&state.agent(agent)?, socket, thread)?;
+                offer_summary(&offer)
+            }
+            Action::Status => json!({
+                "origin": state.context.origin,
+                "profile": state.context.profile,
+                "sessions": state.session_records()?.iter().map(session_summary).collect::<Vec<_>>(),
+                "offers": state.offers()?.iter().map(offer_summary).collect::<Vec<_>>(),
+            }),
+            Action::Attach { session_id } => {
+                let record = state.record(session_id)?;
+                let target = record.terminal.as_ref().ok_or_else(|| {
+                    Error::new(
+                        6,
+                        "continue_in_terminal",
+                        "Continue in the original terminal for this conversation.",
+                    )
+                })?;
+                return target.attach();
+            }
+            Action::Start { agent } => {
+                let agent = state.agent(agent)?;
+                let binding = session::local_binding(&agent)?;
+                let session = state.start(agent, binding)?;
+                session_summary(&session.record)
+            }
+            Action::Connect { offer_id } => {
+                session_summary(&state.consume_offer(offer_id, None)?.record)
+            }
+            Action::Stop { session_id } => lifecycle(&state, session_id, false)?,
+            Action::Disconnect { session_id } => lifecycle(&state, session_id, true)?,
+            Action::SessionWorker { session_id } => return session::worker(&state, session_id),
+        };
+        print_result(&value, machine)
+    }
+}
+
+fn doctor(state: &StateDir, agent: Option<&str>) -> Result<Value> {
+    let agents = match agent {
+        Some(alias) => vec![state.agent(alias)?],
+        None => state.agents()?,
+    };
+    let items = agents
+        .iter()
+        .map(|agent| {
+            let probe =
+                adapters::for_harness(agent.harness).and_then(|adapter| adapter.probe(agent));
+            let capabilities = match probe {
+                Ok(value) => json!(value),
+                Err(error) => json!({ "issues":[error.message()] }),
+            };
+            json!({"agent":agent.summary(),"capabilities":capabilities})
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "storage": "private",
+        "screen": terminal::TerminalTarget::available(),
+        "installed": {
+            "codex": installed_version(Harness::Codex),
+            "claude_code": installed_version(Harness::ClaudeCode),
+        },
+        "items":items,
+    }))
+}
+
+fn installed_version(harness: Harness) -> Option<String> {
+    let binary = config::executable(Path::new(harness.binary_name())).ok()?;
+    let output = Command::new(binary)
+        .arg("--version")
+        .env_clear()
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8(output.stdout).ok()?;
+    let version = version.trim();
+    (!version.is_empty() && version.len() <= 96 && !version.chars().any(char::is_control))
+        .then(|| version.to_owned())
+}
+
+fn offer_summary(offer: &Offer) -> Value {
+    json!({
+        "id": offer.id,
+        "agent_id": offer.agent_id,
+        "profile_revision": offer.profile_revision.to_string(),
+        "expires_at": offer.expires_at,
+        "warning": "The conversation retains its local permissions. Prior context may influence new replies.",
+    })
+}
+
+fn session_summary(record: &SessionRecord) -> Value {
+    let stage = if record.stage == Stage::Ready && SessionHost::recover(record.clone()).is_err() {
+        Stage::ReconnectRequired
+    } else {
+        record.stage
+    };
+    let outcome_unknown = record.pending.as_ref().is_some_and(|pending| {
+        pending.stage == journal::CommandStage::OutcomeUnknown || stage == Stage::ReconnectRequired
+    });
+    json!({
+        "session_id": record.binding.session_id,
+        "agent_id": record.binding.agent_id,
+        "ownership": record.owner,
+        "state": stage,
+        "outcome_unknown": outcome_unknown,
+        "effective_profile": record.source.as_ref().and_then(|source| source.profile.as_ref()),
+        "terminal": record.terminal.as_ref().is_some_and(|target| target.is_live()),
+        "reason": record.reason,
+    })
+}
+
+fn lifecycle(state: &StateDir, session_id: &str, disconnect: bool) -> Result<Value> {
+    let stage = if disconnect {
+        Stage::Disconnected
+    } else {
+        Stage::Stopped
+    };
+    let record = state.record(session_id)?;
+    if record.stage == stage {
+        return Ok(session_summary(&record));
+    }
+    let host = SessionHost::recover(record)?;
+    let id = journal::random_id()?;
+    if disconnect {
+        host.dispatch(SessionCommand::Disconnect { id })?;
+    } else {
+        host.dispatch(SessionCommand::Stop { id })?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let record = state.record(session_id)?;
+        if record.stage == stage {
+            return Ok(session_summary(&record));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(Error::new(
+        6,
+        "outcome_unknown",
+        "The local worker did not confirm the lifecycle change.",
+    ))
 }

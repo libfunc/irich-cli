@@ -87,6 +87,11 @@ impl Error {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn message(&self) -> &str {
+        self.body["message"].as_str().unwrap_or("Request failed.")
+    }
+
     pub fn print(&self, json: bool) {
         if json {
             eprintln!("{}", self.body);

@@ -72,11 +72,11 @@ use std::{env, fs, os::unix::fs::PermissionsExt, path::Path};
 
 use serde_json::{Value, json};
 
+use super::journal::{self, JournalContext};
 use crate::{
     api::{Error, Result},
     auth::Profile,
 };
-use super::journal::{self, JournalContext};
 
 impl Harness {
     pub fn binary_name(self) -> &'static str {
@@ -128,8 +128,10 @@ impl StateDir {
     }
 
     pub fn agents(&self) -> Result<Vec<AgentConfig>> {
-        Ok(journal::read_optional::<Vec<AgentConfig>>(&self.root.join("agents.json"))?
-            .unwrap_or_default())
+        Ok(
+            journal::read_optional::<Vec<AgentConfig>>(&self.root.join("agents.json"))?
+                .unwrap_or_default(),
+        )
     }
 
     pub fn agent(&self, alias: &str) -> Result<AgentConfig> {
@@ -144,18 +146,27 @@ impl StateDir {
         let _lock = journal::lock(&self.root.join("agents.lock"))?;
         let mut agents = self.agents()?;
         if agents.iter().any(|agent| agent.alias == options.alias) {
-            return Err(Error::new(6, "agent_exists", "That local agent alias is in use."));
+            return Err(Error::new(
+                6,
+                "agent_exists",
+                "That local agent alias is in use.",
+            ));
         }
         let agent = AgentConfig {
             id: journal::random_id()?,
             alias: options.alias.clone(),
             name: display_name(options.name.as_deref().unwrap_or(&options.alias))?,
             workspace: self.workspace(&options.workspace)?,
-            workspace_alias: display_name(options.workspace_alias.as_deref().unwrap_or(&options.alias))?,
+            workspace_alias: display_name(
+                options.workspace_alias.as_deref().unwrap_or(&options.alias),
+            )?,
             mode: options.profile_mode,
             harness: options.harness,
             binary: executable(
-                options.binary.as_deref().unwrap_or(Path::new(options.harness.binary_name())),
+                options
+                    .binary
+                    .as_deref()
+                    .unwrap_or(Path::new(options.harness.binary_name())),
             )?,
             codex_home: options.codex_home.as_deref().map(directory).transpose()?,
             revision: 1,
@@ -190,7 +201,9 @@ impl StateDir {
         if let Some(home) = &options.codex_home {
             agent.codex_home = Some(directory(home)?);
         }
-        agent.revision = agent.revision.checked_add(1)
+        agent.revision = agent
+            .revision
+            .checked_add(1)
             .ok_or_else(|| Error::local("The local agent revision is exhausted."))?;
         let result = agent.clone();
         journal::save(&self.root.join("agents.json"), &agents)?;
@@ -200,7 +213,9 @@ impl StateDir {
     pub fn remove(&self, alias: &str) -> Result<AgentConfig> {
         let _lock = journal::lock(&self.root.join("agents.lock"))?;
         let mut agents = self.agents()?;
-        let index = agents.iter().position(|agent| agent.alias == alias)
+        let index = agents
+            .iter()
+            .position(|agent| agent.alias == alias)
             .ok_or_else(|| Error::new(5, "agent_not_found", "No local agent has that alias."))?;
         let removed = agents.remove(index);
         journal::save(&self.root.join("agents.json"), &agents)?;
@@ -211,32 +226,45 @@ impl StateDir {
         let path = directory(path)?;
         let bridge = self.root.parent().expect("bridge root has a parent");
         if bridge.starts_with(&path) || path.starts_with(bridge) {
-            return Err(Error::usage("Choose a workspace separate from the bridge directory."));
+            return Err(Error::usage(
+                "Choose a workspace separate from the bridge directory.",
+            ));
         }
         Ok(path)
     }
 }
 
 fn validate_alias(alias: &str) -> Result<()> {
-    if alias.is_empty() || alias.len() > 48 || !alias.bytes().all(|byte| {
-        byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte)
-    }) {
-        return Err(Error::usage("Use 1–48 lowercase letters, digits, underscores or hyphens for the agent alias."));
+    if alias.is_empty()
+        || alias.len() > 48
+        || !alias
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
+    {
+        return Err(Error::usage(
+            "Use 1–48 lowercase letters, digits, underscores or hyphens for the agent alias.",
+        ));
     }
     Ok(())
 }
 
 fn display_name(name: &str) -> Result<String> {
     if name.trim().is_empty() || name.len() > 120 || name.chars().any(char::is_control) {
-        return Err(Error::usage("Choose a name with 1–120 bytes and no control characters."));
+        return Err(Error::usage(
+            "Choose a name with 1–120 bytes and no control characters.",
+        ));
     }
     Ok(name.to_owned())
 }
 
 fn directory(path: &Path) -> Result<PathBuf> {
-    let resolved = path.canonicalize().map_err(|_| Error::usage("The configured directory is unavailable."))?;
+    let resolved = path
+        .canonicalize()
+        .map_err(|_| Error::usage("The configured directory is unavailable."))?;
     if !resolved.is_dir() || resolved.to_str().is_none() {
-        return Err(Error::usage("The configured path must be a UTF-8 directory."));
+        return Err(Error::usage(
+            "The configured path must be a UTF-8 directory.",
+        ));
     }
     Ok(resolved)
 }
@@ -250,11 +278,18 @@ pub fn executable(path: &Path) -> Result<PathBuf> {
     };
     let found = if path.components().count() == 1 && !path.is_absolute() {
         env::var_os("PATH").and_then(|paths| {
-            env::split_paths(&paths).filter(|dir| dir.is_absolute())
+            env::split_paths(&paths)
+                .filter(|dir| dir.is_absolute())
                 .find_map(|dir| is_executable(&dir.join(path)))
         })
     } else {
         is_executable(path)
     };
-    found.ok_or_else(|| Error::new(5, "binary_unavailable", "The configured executable was not found."))
+    found.ok_or_else(|| {
+        Error::new(
+            5,
+            "binary_unavailable",
+            "The configured executable was not found.",
+        )
+    })
 }

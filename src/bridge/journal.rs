@@ -102,10 +102,19 @@ pub struct SessionRecord {
 
 impl SessionRecord {
     pub fn load(path: &Path) -> Result<Self> {
-        let record: Self = read_optional(path)?
-            .ok_or_else(|| Error::new(5, "session_not_found", "The local session record is missing."))?;
+        let record: Self = read_optional(path)?.ok_or_else(|| {
+            Error::new(
+                5,
+                "session_not_found",
+                "The local session record is missing.",
+            )
+        })?;
         if record.version != VERSION {
-            return Err(Error::new(6, "local_version", "The local session format is incompatible."));
+            return Err(Error::new(
+                6,
+                "local_version",
+                "The local session format is incompatible.",
+            ));
         }
         Ok(record)
     }
@@ -136,24 +145,46 @@ pub fn random_token<const N: usize>() -> Result<String> {
 }
 
 pub fn valid_id(id: &str) -> bool {
-    URL_SAFE_NO_PAD.decode(id).is_ok_and(|bytes| bytes.len() == 16)
+    URL_SAFE_NO_PAD
+        .decode(id)
+        .is_ok_and(|bytes| bytes.len() == 16)
 }
 
 pub fn private_dir(path: &Path) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err(Error::local("Could not create the private bridge directory.")),
+        Err(_) => {
+            return Err(Error::local(
+                "Could not create the private bridge directory.",
+            ));
+        }
     }
     let metadata = fs::symlink_metadata(path)
         .map_err(|_| Error::local("Could not inspect the private bridge directory."))?;
     if !metadata.is_dir() || metadata.uid() != owner_uid() || metadata.mode() & 0o077 != 0 {
-        return Err(Error::local("The bridge directory must be owned by the current user and private."));
+        return Err(Error::local(
+            "The bridge directory must be owned by the current user and private.",
+        ));
     }
     Ok(())
 }
 
 pub fn lock(path: &Path) -> Result<File> {
+    let file = lock_file(path)?;
+    file.lock()
+        .map_err(|_| Error::local("Could not lock bridge state."))?;
+    Ok(file)
+}
+
+pub fn try_lock(path: &Path) -> Result<File> {
+    let file = lock_file(path)?;
+    file.try_lock()
+        .map_err(|_| Error::local("Bridge state is locked."))?;
+    Ok(file)
+}
+
+fn lock_file(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -164,38 +195,52 @@ pub fn lock(path: &Path) -> Result<File> {
         .open(path)
         .map_err(|_| Error::local("Could not open the private bridge lock."))?;
     checked_file(&file)?;
-    file.lock().map_err(|_| Error::local("Could not lock bridge state."))?;
     Ok(file)
 }
 
 pub fn read_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Error::local("Could not read private bridge state.")),
     };
     checked_file(&file)?;
-    serde_json::from_reader(file).map(Some)
+    serde_json::from_reader(file)
+        .map(Some)
         .map_err(|_| Error::local("Private bridge state has an invalid format."))
 }
 
 fn checked_file(file: &File) -> Result<()> {
-    let metadata = file.metadata().map_err(|_| Error::local("Could not inspect bridge state."))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| Error::local("Could not inspect bridge state."))?;
     if !metadata.is_file() || metadata.uid() != owner_uid() || metadata.mode() & 0o077 != 0 {
-        return Err(Error::local("Bridge state must be owned by the current user and private."));
+        return Err(Error::local(
+            "Bridge state must be owned by the current user and private.",
+        ));
     }
     Ok(())
 }
 
 pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| Error::local("No bridge directory was selected."))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::local("No bridge directory was selected."))?;
     let mut file = tempfile::NamedTempFile::new_in(parent)
         .map_err(|_| Error::local("Could not prepare private bridge state."))?;
     serde_json::to_writer(&mut file, value)
         .map_err(|_| Error::local("Could not encode bridge state."))?;
-    file.as_file().sync_all().map_err(|_| Error::local("Could not flush bridge state."))?;
-    file.persist(path).map_err(|_| Error::local("Could not save bridge state."))?;
-    File::open(parent).and_then(|dir| dir.sync_all())
+    file.as_file()
+        .sync_all()
+        .map_err(|_| Error::local("Could not flush bridge state."))?;
+    file.persist(path)
+        .map_err(|_| Error::local("Could not save bridge state."))?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
         .map_err(|_| Error::local("Could not flush the bridge directory."))?;
     Ok(())
 }
@@ -206,7 +251,11 @@ pub fn entries(path: &Path) -> Result<Vec<PathBuf>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(Error::local("Could not list private bridge state.")),
     };
-    files.map(|entry| {
-        entry.map(|entry| entry.path()).map_err(|_| Error::local("Could not list private bridge state."))
-    }).collect()
+    files
+        .map(|entry| {
+            entry
+                .map(|entry| entry.path())
+                .map_err(|_| Error::local("Could not list private bridge state."))
+        })
+        .collect()
 }

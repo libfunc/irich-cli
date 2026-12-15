@@ -28,7 +28,11 @@ pub struct ProcessIdentity {
 impl ProcessIdentity {
     pub fn read(pid: u32) -> Result<Self> {
         let (started_at, uid) = process_info(pid).ok_or_else(stale_process)?;
-        Ok(Self { pid, started_at, uid })
+        Ok(Self {
+            pid,
+            started_at,
+            uid,
+        })
     }
 
     pub fn is_live(&self) -> bool {
@@ -57,7 +61,11 @@ fn process_info(pid: u32) -> Option<(u64, u32)> {
     // SAFETY: the output allocation has the type and length required by PROC_PIDTBSDINFO.
     let read = unsafe {
         libc::proc_pidinfo(
-            pid.try_into().ok()?, libc::PROC_PIDTBSDINFO, 0, data.as_mut_ptr().cast(), count,
+            pid.try_into().ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            data.as_mut_ptr().cast(),
+            count,
         )
     };
     if read != count {
@@ -68,7 +76,10 @@ fn process_info(pid: u32) -> Option<(u64, u32)> {
     if data.pbi_status == libc::SZOMB {
         return None;
     }
-    Some((data.pbi_start_tvsec * 1_000_000 + data.pbi_start_tvusec, data.pbi_uid))
+    Some((
+        data.pbi_start_tvsec * 1_000_000 + data.pbi_start_tvusec,
+        data.pbi_uid,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -100,7 +111,13 @@ fn peer_info(stream: &UnixStream) -> io::Result<(u32, u32)> {
         if libc::getpeereid(fd, &mut uid, &mut gid) != 0 {
             return Err(io::Error::last_os_error());
         }
-        libc::getsockopt(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&mut pid as *mut libc::pid_t).cast(), &mut size)
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut size,
+        )
     };
     if result != 0 || size as usize != size_of::<libc::pid_t>() || pid <= 0 {
         return Err(io::Error::other("Missing Unix peer process"));
@@ -114,7 +131,13 @@ fn peer_info(stream: &UnixStream) -> io::Result<(u32, u32)> {
     let mut size = size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: SO_PEERCRED writes a ucred into the properly sized output allocation.
     let result = unsafe {
-        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, credentials.as_mut_ptr().cast(), &mut size)
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &mut size,
+        )
     };
     if result != 0 || size as usize != size_of::<libc::ucred>() {
         return Err(io::Error::other("Missing Unix peer credentials"));
@@ -159,7 +182,10 @@ impl SocketIdentity {
         })
     }
 
-    pub fn connect(&self, expected: Option<&ProcessIdentity>) -> Result<(UnixStream, ProcessIdentity)> {
+    pub fn connect(
+        &self,
+        expected: Option<&ProcessIdentity>,
+    ) -> Result<(UnixStream, ProcessIdentity)> {
         self.verify()?;
         let stream = UnixStream::connect(&self.path).map_err(|_| stale_process())?;
         let peer = ProcessIdentity::peer(&stream)?;
@@ -179,7 +205,11 @@ impl SocketIdentity {
 }
 
 fn stale_process() -> Error {
-    Error::new(6, "reconnect_required", "The Unix socket or its owner could not be verified.")
+    Error::new(
+        6,
+        "reconnect_required",
+        "The Unix socket or its owner could not be verified.",
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -188,13 +218,20 @@ pub struct TerminalTarget {
     socket_dir: PathBuf,
     name: String,
     pub process: ProcessIdentity,
+    device: u64,
+    inode: u64,
 }
 
 impl TerminalTarget {
     pub fn available() -> bool {
         screen().is_ok_and(|binary| {
-            Command::new(binary).arg("--version").env_clear().output()
-                .is_ok_and(|output| output.status.success())
+            Command::new(binary)
+                .arg("--version")
+                .env_clear()
+                .output()
+                .is_ok_and(|output| {
+                    String::from_utf8_lossy(&output.stdout).starts_with("Screen version ")
+                })
         })
     }
 
@@ -212,7 +249,16 @@ impl TerminalTarget {
         }
         let mut child = target
             .env("SCREENDIR", directory)
-            .args(["-c", "/dev/null", "-D", "-m", "-S", name, "-T", "xterm-256color"])
+            .args([
+                "-c",
+                "/dev/null",
+                "-D",
+                "-m",
+                "-S",
+                name,
+                "-T",
+                "xterm-256color",
+            ])
             .arg(command.get_program())
             .args(command.get_args())
             .stdin(Stdio::null())
@@ -222,20 +268,26 @@ impl TerminalTarget {
             .map_err(|_| Error::local("Could not start the detached Screen terminal."))?;
         let result = (|| {
             let process = ProcessIdentity::read(child.id())?;
-            let target = Self {
-                binary,
-                socket_dir: directory.to_owned(),
-                name: name.to_owned(),
-                process,
-            };
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !target.is_live() {
+            let endpoint = directory.join(format!("{}.{name}", process.pid));
+            loop {
+                if process.is_live()
+                    && let Some(metadata) = screen_endpoint(&endpoint)
+                {
+                    return Ok(Self {
+                        binary,
+                        socket_dir: directory.to_owned(),
+                        name: name.to_owned(),
+                        process,
+                        device: metadata.dev(),
+                        inode: metadata.ino(),
+                    });
+                }
                 if Instant::now() >= deadline || child.try_wait().ok().flatten().is_some() {
                     return Err(Error::local("Screen did not create a local terminal."));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Ok(target)
         })();
         match result {
             Ok(target) => Ok((target, child)),
@@ -253,14 +305,17 @@ impl TerminalTarget {
 
     pub fn is_live(&self) -> bool {
         self.process.is_live()
-            && fs::symlink_metadata(self.socket_dir.join(self.screen_id()))
-                .is_ok_and(|metadata| metadata.uid() == owner_uid() && metadata.file_type().is_socket())
+            && screen_endpoint(&self.socket_dir.join(self.screen_id())).is_some_and(|metadata| {
+                metadata.dev() == self.device && metadata.ino() == self.inode
+            })
     }
 
     pub fn attach(&self) -> Result<()> {
         use std::io::IsTerminal;
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err(Error::usage("Run bridge attach in an interactive terminal."));
+            return Err(Error::usage(
+                "Run bridge attach in an interactive terminal.",
+            ));
         }
         if !self.is_live() {
             return Err(stale_process());
@@ -271,7 +326,9 @@ impl TerminalTarget {
             .status()
             .map_err(|_| Error::local("Could not attach to the Screen terminal."))?;
         if !status.success() {
-            return Err(Error::local("Screen could not attach to the selected terminal."));
+            return Err(Error::local(
+                "Screen could not attach to the selected terminal.",
+            ));
         }
         Ok(())
     }
@@ -306,8 +363,20 @@ impl TerminalTarget {
     }
 }
 
+fn screen_endpoint(path: &Path) -> Option<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    // Apple's Screen 4 uses named FIFOs, while current GNU Screen can use Unix sockets.
+    (metadata.uid() == owner_uid()
+        && (metadata.file_type().is_socket() || metadata.file_type().is_fifo()))
+    .then_some(metadata)
+}
+
 fn screen() -> Result<PathBuf> {
-    executable(Path::new("screen")).map_err(|_| Error::new(
-        5, "terminal_unavailable", "GNU Screen is required for detached sessions.",
-    ))
+    executable(Path::new("screen")).map_err(|_| {
+        Error::new(
+            5,
+            "terminal_unavailable",
+            "GNU Screen is required for detached sessions.",
+        )
+    })
 }

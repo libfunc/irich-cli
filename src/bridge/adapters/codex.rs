@@ -18,7 +18,6 @@ use crate::{
     api::{Error, Result},
     bridge::{
         config::ProfileMode,
-        journal,
         terminal::{ProcessIdentity, SocketIdentity, TerminalTarget},
     },
 };
@@ -39,30 +38,38 @@ impl Adapter for Codex {
             ..Capabilities::default()
         };
         if !terminal {
-            capabilities.issues.push("GNU Screen is required for detached terminals.".into());
+            capabilities
+                .issues
+                .push("GNU Screen is required for detached terminals.".into());
         }
         if cfg.mode == ProfileMode::IrichOnly {
-            capabilities.issues.push("The exclusive i.rich tool inventory has not been verified.".into());
+            capabilities
+                .issues
+                .push("The exclusive i.rich tool inventory has not been verified.".into());
         }
-        let policy = match Policy::new(cfg, None) {
+        let tmp = temp_dir()?;
+        let policy = match Policy::new(cfg, &[tmp.path()]) {
             Ok(policy) => policy,
             Err(_) => {
                 capabilities.issues.push("Workspace requires a private --codex-home separate from the workspace and the default Codex profile.".into());
                 return Ok(capabilities);
             }
         };
-        let tmp = temp_dir()?;
         let mut server = match start_server(cfg, &policy, tmp.path()) {
             Ok(server) => server,
             Err(_) => {
-                capabilities.issues.push("Could not verify the Unix App Server protocol.".into());
+                capabilities
+                    .issues
+                    .push("Could not verify the Unix App Server protocol.".into());
                 return Ok(capabilities);
             }
         };
         capabilities.protocol = Some(server.rpc.version.clone());
         capabilities.login = Some(server.rpc.logged_in()?);
         if capabilities.login == Some(false) {
-            capabilities.issues.push("Log in with Codex in the selected local profile.".into());
+            capabilities
+                .issues
+                .push("Log in with Codex in the selected local profile.".into());
         }
         if cfg.mode == ProfileMode::Custom {
             capabilities.attach_live = true;
@@ -76,7 +83,9 @@ impl Adapter for Codex {
                     "The filesystem probe passed. Workspace and MCP restrictions are checked again at launch.".into(),
                 );
             } else {
-                capabilities.issues.push("The Workspace filesystem probe failed.".into());
+                capabilities
+                    .issues
+                    .push("The Workspace filesystem probe failed.".into());
             }
         }
         capabilities.issues.push(
@@ -87,7 +96,9 @@ impl Adapter for Codex {
 
     fn verify_source(&self, cfg: &AgentConfig, socket: &Path, thread: &str) -> Result<AttachSpec> {
         if cfg.mode != ProfileMode::Custom {
-            return Err(profile_error("Select Custom to inherit an existing Codex conversation's actual permissions."));
+            return Err(profile_error(
+                "Select Custom to inherit an existing Codex conversation's actual permissions.",
+            ));
         }
         validate_thread(thread)?;
         let socket = SocketIdentity::read(socket)?;
@@ -100,16 +111,23 @@ impl Adapter for Codex {
         rpc.check_queue(thread)?;
         Ok(AttachSpec {
             agent: cfg.clone(),
-            source: Source { thread_id: thread.to_owned(), socket, process, profile: None },
+            source: Source {
+                thread_id: thread.to_owned(),
+                socket,
+                process,
+                profile: None,
+            },
         })
     }
 
     fn start(&self, spec: LaunchSpec) -> Result<LiveSession> {
         let cfg = &spec.agent;
         if cfg.mode == ProfileMode::IrichOnly {
-            return Err(profile_error("The exclusive i.rich tool inventory has not been verified."));
+            return Err(profile_error(
+                "The exclusive i.rich tool inventory has not been verified.",
+            ));
         }
-        let policy = Policy::new(cfg, Some(&spec.private_state))?;
+        let policy = Policy::new(cfg, &[&spec.private_state, &spec.runtime_dir])?;
         policy.verify_workspace(cfg, &spec.runtime_dir)?;
         let mut server = start_server(cfg, &policy, &spec.runtime_dir)?;
         if !server.rpc.logged_in()? {
@@ -133,20 +151,33 @@ impl Adapter for Codex {
         let profile = policy.effective_profile(cfg, &result, false)?;
         server.rpc.check_queue(&thread_id)?;
         if cfg.mode == ProfileMode::Workspace {
-            let inventory = server.rpc.request("mcpServerStatus/list", json!({"threadId":thread_id,"limit":100}))?;
+            let inventory = server.rpc.request(
+                "mcpServerStatus/list",
+                json!({"threadId":thread_id,"limit":100}),
+            )?;
             if !inventory["data"].as_array().is_some_and(Vec::is_empty)
                 || !inventory["nextCursor"].is_null()
             {
-                return Err(profile_error("Workspace exposes an unverified MCP tool inventory."));
+                return Err(profile_error(
+                    "Workspace exposes an unverified MCP tool inventory.",
+                ));
             }
         }
 
         // Naming materializes the otherwise empty rollout so another client can resume it.
-        server.rpc.request("thread/name/set", json!({"threadId":thread_id,"name":"i.rich conversation"}))?;
+        server.rpc.request(
+            "thread/name/set",
+            json!({"threadId":thread_id,"name":"i.rich conversation"}),
+        )?;
         let locator = format!("unix://{}", server.socket.locator.display());
-        let mut tui = policy.command(cfg);
+        let mut tui = policy.client_command(cfg);
         tui.args(["--remote", &locator, "resume", &thread_id]);
-        let (terminal, child) = TerminalTarget::start(&spec.runtime_dir, "irich", &tui)?;
+        let (terminal, mut tui) = TerminalTarget::start(&spec.runtime_dir, "irich", &tui)?;
+        thread::sleep(Duration::from_millis(300));
+        if !terminal.is_live() {
+            let _ = tui.try_wait();
+            return Err(Error::local("The Codex terminal exited during startup."));
+        }
         let source = Source {
             thread_id,
             socket: server.socket.clone(),
@@ -155,16 +186,18 @@ impl Adapter for Codex {
         };
         let Server { rpc, mut child, .. } = server;
         let processes = OwnedProcesses {
-            app: child.take().expect("an opened server owns its child"),
+            app: child.0.take().expect("an opened server owns its child"),
             terminal,
-            tui: child_process(child, child), // replaced below during implementation
+            tui,
         };
         Ok(run_adapter(rpc, source, Some(processes)))
     }
 
     fn connect(&self, mut spec: AttachSpec) -> Result<LiveSession> {
         if spec.agent.mode != ProfileMode::Custom {
-            return Err(profile_error("Existing Codex conversations retain their Custom permissions."));
+            return Err(profile_error(
+                "Existing Codex conversations retain their Custom permissions.",
+            ));
         }
         let source = &mut spec.source;
         let (mut rpc, _) = Rpc::open(&source.socket, Some(&source.process))?;
@@ -174,46 +207,69 @@ impl Adapter for Codex {
             return Err(login_required());
         }
         rpc.check_queue(&source.thread_id)?;
-        let response = rpc.request("thread/resume", json!({
-            "threadId": source.thread_id,
-            "excludeTurns": true,
-        }))?;
+        let response = rpc.request(
+            "thread/resume",
+            json!({
+                "threadId": source.thread_id,
+                "excludeTurns": true,
+            }),
+        )?;
         if read_thread_id(&response)? != source.thread_id {
             return Err(wrong_thread());
         }
         rpc.require_loaded(&source.thread_id, true)?;
-        source.profile = Some(Policy::new(&spec.agent, None)?.effective_profile(&spec.agent, &response, true)?);
+        source.profile =
+            Some(Policy::new(&spec.agent, &[])?.effective_profile(&spec.agent, &response, true)?);
         Ok(run_adapter(rpc, spec.source, None))
     }
 }
 
 fn version(binary: &Path) -> Result<String> {
-    let output = Command::new(binary).arg("--version").env_clear().output()
+    let output = Command::new(binary)
+        .arg("--version")
+        .env_clear()
+        .output()
         .map_err(|_| Error::local("Could not check the configured Codex executable."))?;
     let value = String::from_utf8_lossy(&output.stdout);
-    value.trim().strip_prefix("codex-cli ")
+    value
+        .trim()
+        .strip_prefix("codex-cli ")
         .filter(|_| output.status.success())
         .filter(|version| valid_version(version))
         .map(str::to_owned)
-        .ok_or_else(|| Error::new(6, "adapter_unavailable", "The configured binary did not report a Codex CLI version."))
+        .ok_or_else(|| {
+            Error::new(
+                6,
+                "adapter_unavailable",
+                "The configured binary did not report a Codex CLI version.",
+            )
+        })
 }
 
 fn valid_version(version: &str) -> bool {
-    !version.is_empty() && version.len() <= 64
-        && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte))
+    !version.is_empty()
+        && version.len() <= 64
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte))
 }
 
 fn configured_home(cfg: &AgentConfig) -> Option<PathBuf> {
-    cfg.codex_home.clone().or_else(|| dirs::home_dir().map(|home| {
-        let path = home.join(".codex");
-        path.canonicalize().unwrap_or(path)
-    }))
+    cfg.codex_home.clone().or_else(|| {
+        dirs::home_dir().map(|home| {
+            let path = home.join(".codex");
+            path.canonicalize().unwrap_or(path)
+        })
+    })
 }
 
 fn validate_thread(thread: &str) -> Result<()> {
-    if thread.is_empty() || thread.len() > 128 || thread.bytes().any(|byte| {
-        !byte.is_ascii_alphanumeric() && !b"_:-".contains(&byte)
-    }) {
+    if thread.is_empty()
+        || thread.len() > 128
+        || thread
+            .bytes()
+            .any(|byte| !byte.is_ascii_alphanumeric() && !b"_:-".contains(&byte))
+    {
         return Err(Error::usage("Provide the exact Codex thread ID."));
     }
     Ok(())
@@ -226,7 +282,11 @@ fn read_thread_id(value: &Value) -> Result<&str> {
 }
 
 fn login_required() -> Error {
-    Error::new(3, "harness_login_required", "Log in with Codex using the selected local profile.")
+    Error::new(
+        3,
+        "harness_login_required",
+        "Log in with Codex using the selected local profile.",
+    )
 }
 
 fn profile_error(message: &str) -> Error {
@@ -234,11 +294,17 @@ fn profile_error(message: &str) -> Error {
 }
 
 fn wrong_thread() -> Error {
-    Error::new(6, "reconnect_required", "The exact Codex thread is unavailable. Resume it explicitly in the local terminal.")
+    Error::new(
+        6,
+        "reconnect_required",
+        "The exact Codex thread is unavailable. Resume it explicitly in the local terminal.",
+    )
 }
 
 pub(super) fn temp_dir() -> Result<tempfile::TempDir> {
-    let tmp = Path::new("/tmp").canonicalize().map_err(|_| Error::local("No local runtime directory is available."))?;
+    let tmp = Path::new("/tmp")
+        .canonicalize()
+        .map_err(|_| Error::local("No local runtime directory is available."))?;
     tempfile::Builder::new()
         .prefix("irich-")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -253,25 +319,36 @@ struct Policy {
 }
 
 impl Policy {
-    fn new(cfg: &AgentConfig, state: Option<&Path>) -> Result<Self> {
-        let home = configured_home(cfg).ok_or_else(|| profile_error("No Codex profile is configured."))?;
+    fn new(cfg: &AgentConfig, protected: &[&Path]) -> Result<Self> {
+        let home =
+            configured_home(cfg).ok_or_else(|| profile_error("No Codex profile is configured."))?;
         let mut config = Vec::new();
         if cfg.mode == ProfileMode::Workspace {
-            let private = cfg.codex_home.as_ref().ok_or_else(|| profile_error(
-                "Configure an isolated --codex-home for Workspace.",
-            ))?;
-            let personal = dirs::home_dir().ok_or_else(|| profile_error("The user's home could not be verified."))?;
+            let private = cfg.codex_home.as_ref().ok_or_else(|| {
+                profile_error("Configure an isolated --codex-home for Workspace.")
+            })?;
+            let personal = dirs::home_dir()
+                .ok_or_else(|| profile_error("The user's home could not be verified."))?;
             let default = personal.join(".codex");
             let default = default.canonicalize().unwrap_or(default);
             use std::os::unix::fs::MetadataExt;
-            let metadata = private.metadata().map_err(|_| profile_error("The Codex home is unavailable."))?;
-            if !metadata.is_dir() || metadata.uid() != crate::bridge::terminal::owner_uid()
+            let metadata = private
+                .metadata()
+                .map_err(|_| profile_error("The Codex home is unavailable."))?;
+            if !metadata.is_dir()
+                || metadata.uid() != crate::bridge::terminal::owner_uid()
                 || metadata.mode() & 0o077 != 0
-                || cfg.workspace.starts_with(private) || private.starts_with(&cfg.workspace)
-                || private.starts_with(&default) || default.starts_with(private)
-                || state.is_some_and(|state| private.starts_with(state) || state.starts_with(private))
+                || cfg.workspace.starts_with(private)
+                || private.starts_with(&cfg.workspace)
+                || private.starts_with(&default)
+                || default.starts_with(private)
+                || protected
+                    .iter()
+                    .any(|path| private.starts_with(path) || path.starts_with(private))
             {
-                return Err(profile_error("Workspace requires a separate private Codex home."));
+                return Err(profile_error(
+                    "Workspace requires a separate private Codex home.",
+                ));
             }
 
             let mut filesystem = vec![
@@ -280,14 +357,22 @@ impl Policy {
                 (private.to_string_lossy().into_owned(), "deny"),
                 (default.to_string_lossy().into_owned(), "deny"),
             ];
-            if let Some(state) = state {
-                filesystem.push((state.to_string_lossy().into_owned(), "deny"));
+            for path in protected {
+                filesystem.push((path.to_string_lossy().into_owned(), "deny"));
             }
-            let tmp = Path::new("/tmp").canonicalize().map_err(|_| profile_error("Could not resolve local sockets."))?;
-            let daemon_sockets = tmp.join(format!("codex-daemon-{}", crate::bridge::terminal::owner_uid()));
+            let tmp = Path::new("/tmp")
+                .canonicalize()
+                .map_err(|_| profile_error("Could not resolve local sockets."))?;
+            let daemon_sockets = tmp.join(format!(
+                "codex-daemon-{}",
+                crate::bridge::terminal::owner_uid()
+            ));
             filesystem.push((daemon_sockets.to_string_lossy().into_owned(), "deny"));
-            let filesystem = filesystem.into_iter().map(|(key, mode)| format!("{}=\"{mode}\"", json!(key)))
-                .collect::<Vec<_>>().join(",");
+            let filesystem = filesystem
+                .into_iter()
+                .map(|(key, mode)| format!("{}=\"{mode}\"", json!(key)))
+                .collect::<Vec<_>>()
+                .join(",");
             config.extend([
                 format!("default_permissions=\"{WORKSPACE_PROFILE}\""),
                 format!("permissions.{WORKSPACE_PROFILE}={{filesystem={{{filesystem}}},network={{enabled=false}}}}"),
@@ -300,25 +385,41 @@ impl Policy {
                 "projects={}".into(),
             ]);
         }
-        Ok(Self { home, mode: cfg.mode, config })
+        Ok(Self {
+            home,
+            mode: cfg.mode,
+            config,
+        })
     }
 
     fn command(&self, cfg: &AgentConfig) -> Command {
-        let mut command = Command::new(&cfg.binary);
-        command.env_clear()
-            .env("CODEX_HOME", &self.home)
-            .env("HOME", if self.mode == ProfileMode::Custom {
-                dirs::home_dir().unwrap_or_else(|| self.home.clone())
-            } else {
-                self.home.clone()
-            })
-            .env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()))
-            .env("TERM", "xterm-256color")
-            .env("LANG", "en_US.UTF-8")
-            .current_dir(&cfg.workspace);
+        let mut command = self.client_command(cfg);
         for config in &self.config {
             command.arg("-c").arg(config);
         }
+        command
+    }
+
+    fn client_command(&self, cfg: &AgentConfig) -> Command {
+        let mut command = Command::new(&cfg.binary);
+        command
+            .env_clear()
+            .env("CODEX_HOME", &self.home)
+            .env(
+                "HOME",
+                if self.mode == ProfileMode::Custom {
+                    dirs::home_dir().unwrap_or_else(|| self.home.clone())
+                } else {
+                    self.home.clone()
+                },
+            )
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
+            .env("TERM", "xterm-256color")
+            .env("LANG", "en_US.UTF-8")
+            .current_dir(&cfg.workspace);
         command
     }
 
@@ -340,24 +441,46 @@ impl Policy {
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .status()
         .map_err(|_| profile_error("Could not run the Workspace sandbox probe."))?;
-        if !status.success() || std::fs::read(inside.path()).ok().as_deref() != Some(b"x")
+        if !status.success()
+            || std::fs::read(inside.path()).ok().as_deref() != Some(b"x")
             || outside.path().metadata().map(|meta| meta.len()).ok() != Some(0)
         {
-            return Err(profile_error("Codex could not enforce the Workspace filesystem restrictions."));
+            return Err(profile_error(
+                "Codex could not enforce the Workspace filesystem restrictions.",
+            ));
         }
         Ok(())
     }
 
-    fn effective_profile(&self, cfg: &AgentConfig, result: &Value, inherited: bool) -> Result<EffectiveProfile> {
-        let sandbox = result["sandbox"]["type"].as_str().filter(|value| {
-            matches!(*value, "readOnly" | "workspaceWrite" | "dangerFullAccess" | "externalSandbox")
-        }).ok_or_else(|| profile_error("Codex did not report its effective sandbox."))?;
+    fn effective_profile(
+        &self,
+        cfg: &AgentConfig,
+        result: &Value,
+        inherited: bool,
+    ) -> Result<EffectiveProfile> {
+        let sandbox = result["sandbox"]["type"]
+            .as_str()
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "readOnly" | "workspaceWrite" | "dangerFullAccess" | "externalSandbox"
+                )
+            })
+            .ok_or_else(|| profile_error("Codex did not report its effective sandbox."))?;
         let approval = result["approvalPolicy"].as_str().unwrap_or("configured");
-        let model = result["model"].as_str().filter(|value| !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control))
+        let model = result["model"]
+            .as_str()
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+            })
             .ok_or_else(|| profile_error("Codex did not report its effective model."))?;
         if self.mode == ProfileMode::Workspace {
-            let cwd = result["cwd"].as_str().and_then(|path| Path::new(path).canonicalize().ok());
-            let roots = result["runtimeWorkspaceRoots"].as_array().filter(|roots| roots.len() == 1)
+            let cwd = result["cwd"]
+                .as_str()
+                .and_then(|path| Path::new(path).canonicalize().ok());
+            let roots = result["runtimeWorkspaceRoots"]
+                .as_array()
+                .filter(|roots| roots.len() == 1)
                 .and_then(|roots| roots[0].as_str())
                 .and_then(|path| Path::new(path).canonicalize().ok());
             if result["activePermissionProfile"]["id"] != WORKSPACE_PROFILE
@@ -367,12 +490,17 @@ impl Policy {
                 || roots.as_ref() != Some(&cfg.workspace)
                 || approval != "never"
             {
-                return Err(profile_error("Codex did not confirm the Workspace sandbox and approval settings."));
+                return Err(profile_error(
+                    "Codex did not confirm the Workspace sandbox and approval settings.",
+                ));
             }
         }
         Ok(EffectiveProfile {
-            mode: self.mode, inherited, sandbox: sandbox.into(),
-            approval_policy: approval.into(), model: model.into(),
+            mode: self.mode,
+            inherited,
+            sandbox: sandbox.into(),
+            approval_policy: approval.into(),
+            model: model.into(),
         })
     }
 }
@@ -381,16 +509,15 @@ struct Server {
     rpc: Rpc,
     socket: SocketIdentity,
     process: ProcessIdentity,
-    child: Option<KillOnDrop>,
+    child: KillOnDrop,
 }
 
-struct KillOnDrop(Child);
+struct KillOnDrop(Option<Child>);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if let Some(child) = &mut self.0 {
+            let _ = stop_child(child);
         }
     }
 }
@@ -399,20 +526,35 @@ fn start_server(cfg: &AgentConfig, policy: &Policy, directory: &Path) -> Result<
     let path = directory.join("codex.sock");
     let locator = format!("unix://{}", path.display());
     let mut command = policy.command(cfg);
-    let mut child = KillOnDrop(command.args(["app-server", "--listen", &locator])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().map_err(|_| Error::local("Could not start the local Codex App Server."))?);
-    let process = ProcessIdentity::read(child.0.id())?;
+    let child = command
+        .args(["app-server", "--listen", &locator])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Error::local("Could not start the local Codex App Server."))?;
+    let mut guard = KillOnDrop(Some(child));
+    let child = guard.0.as_mut().expect("the server guard owns its child");
+    let process = ProcessIdentity::read(child.id())?;
     let deadline = Instant::now() + CALL_TIMEOUT;
     loop {
         if let Ok(socket) = SocketIdentity::read(&path)
             && let Ok((rpc, _)) = Rpc::open(&socket, Some(&process))
         {
             rpc.check_home(Some(&policy.home))?;
-            return Ok(Server { rpc, socket, process, child: Some(child) });
+            return Ok(Server {
+                rpc,
+                socket,
+                process,
+                child: guard,
+            });
         }
-        if Instant::now() >= deadline || child.0.try_wait().ok().flatten().is_some() {
-            return Err(Error::new(6, "adapter_unavailable", "Codex did not start a verified Unix App Server."));
+        if Instant::now() >= deadline || child.try_wait().ok().flatten().is_some() {
+            return Err(Error::new(
+                6,
+                "adapter_unavailable",
+                "Codex did not start a verified Unix App Server.",
+            ));
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -426,39 +568,72 @@ struct Rpc {
 }
 
 impl Rpc {
-    fn open(socket: &SocketIdentity, process: Option<&ProcessIdentity>) -> Result<(Self, ProcessIdentity)> {
+    fn open(
+        socket: &SocketIdentity,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<(Self, ProcessIdentity)> {
         let (stream, peer) = socket.connect(process)?;
-        stream.set_read_timeout(Some(CALL_TIMEOUT)).map_err(|_| unavailable())?;
-        stream.set_write_timeout(Some(CALL_TIMEOUT)).map_err(|_| unavailable())?;
+        stream
+            .set_read_timeout(Some(CALL_TIMEOUT))
+            .map_err(|_| unavailable())?;
+        stream
+            .set_write_timeout(Some(CALL_TIMEOUT))
+            .map_err(|_| unavailable())?;
         let settings = WebSocketConfig::default()
-            .max_message_size(Some(1024 * 1024)).max_frame_size(Some(1024 * 1024));
+            .max_message_size(Some(1024 * 1024))
+            .max_frame_size(Some(1024 * 1024));
         let (socket, _) = client_with_config("ws://localhost/", stream, Some(settings))
             .map_err(|_| unavailable())?;
-        socket.get_ref().set_read_timeout(Some(READ_TIMEOUT)).map_err(|_| unavailable())?;
-        let mut rpc = Self { socket, next_id: 1, version: String::new(), home: PathBuf::new() };
-        let response = rpc.request("initialize", json!({
-            "clientInfo":{"name":"irich-bridge","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"experimentalApi":true},
-        }))?;
-        rpc.version = response["userAgent"].as_str().and_then(|value| value.split_whitespace().next())
+        socket
+            .get_ref()
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .map_err(|_| unavailable())?;
+        let mut rpc = Self {
+            socket,
+            next_id: 1,
+            version: String::new(),
+            home: PathBuf::new(),
+        };
+        let response = rpc.request(
+            "initialize",
+            json!({
+                "clientInfo":{"name":"irich-bridge","version":env!("CARGO_PKG_VERSION")},
+                "capabilities":{"experimentalApi":true},
+            }),
+        )?;
+        rpc.version = response["userAgent"]
+            .as_str()
+            .and_then(|value| value.split_whitespace().next())
             .and_then(|value| value.strip_prefix("irich-bridge/"))
-            .filter(|value| valid_version(value)).ok_or_else(unavailable)?.to_owned();
-        rpc.home = response["codexHome"].as_str().map(PathBuf::from).ok_or_else(unavailable)?;
+            .filter(|value| valid_version(value))
+            .ok_or_else(unavailable)?
+            .to_owned();
+        rpc.home = response["codexHome"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(unavailable)?;
         rpc.write(json!({"method":"initialized"}))?;
         Ok((rpc, peer))
     }
 
     fn check_home(&self, expected: Option<&Path>) -> Result<()> {
-        let home = self.home.canonicalize().unwrap_or_else(|_| self.home.clone());
+        let home = self
+            .home
+            .canonicalize()
+            .unwrap_or_else(|_| self.home.clone());
         if !home.is_absolute() || Some(home.as_path()) != expected {
-            return Err(profile_error("The App Server belongs to a different local Codex profile."));
+            return Err(profile_error(
+                "The App Server belongs to a different local Codex profile.",
+            ));
         }
         Ok(())
     }
 
     fn logged_in(&mut self) -> Result<bool> {
         let account = self.request("account/read", json!({"refreshToken": false}))?;
-        let requires_auth = account["requiresOpenaiAuth"].as_bool().ok_or_else(unavailable)?;
+        let requires_auth = account["requiresOpenaiAuth"]
+            .as_bool()
+            .ok_or_else(unavailable)?;
         Ok(!requires_auth || account["account"].is_object())
     }
 
@@ -480,19 +655,33 @@ impl Rpc {
         if !loaded {
             return Err(wrong_thread());
         }
-        let result = self.request("thread/read", json!({"threadId":thread,"includeTurns":false}))?;
+        let result = self.request(
+            "thread/read",
+            json!({"threadId":thread,"includeTurns":false}),
+        )?;
         if read_thread_id(&result)? != thread || result["thread"]["ephemeral"] != false {
             return Err(wrong_thread());
         }
         if idle && result["thread"]["status"]["type"] != "idle" {
-            return Err(Error::new(6, "session_busy", "The selected Codex thread is busy."));
+            return Err(Error::new(
+                6,
+                "session_busy",
+                "The selected Codex thread is busy.",
+            ));
         }
         Ok(())
     }
 
     fn check_queue(&mut self, thread: &str) -> Result<()> {
-        let result = self.request("thread/queue/list", json!({"threadId":thread,"limit":1}))
-            .map_err(|_| Error::new(6, "adapter_unavailable", "Codex did not verify its atomic start-if-idle queue."))?;
+        let result = self
+            .request("thread/queue/list", json!({"threadId":thread,"limit":1}))
+            .map_err(|_| {
+                Error::new(
+                    6,
+                    "adapter_unavailable",
+                    "Codex did not verify its atomic start-if-idle queue.",
+                )
+            })?;
         if result["data"].as_array().is_none() {
             return Err(unavailable());
         }
@@ -503,39 +692,538 @@ impl Rpc {
         self.request_with(method, params, |_| {})
     }
 
-    fn request_with(&mut self, method: &str, params: Value, mut observe: impl FnMut(Value)) -> Result<Value> {
+    fn request_with(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut observe: impl FnMut(Value),
+    ) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         self.write(json!({"id":id,"method":method,"params":params}))?;
         let deadline = Instant::now() + CALL_TIMEOUT;
         while Instant::now() < deadline {
-            let Some(message) = self.message()? else { continue };
+            let Some(message) = self.message()? else {
+                continue;
+            };
             if message.get("method").is_some() {
                 observe(message);
             } else if message["id"] == id {
-                return message.get("result").filter(|_| message.get("error").is_none()).cloned()
-                    .ok_or_else(|| Error::new(6, "codex_request_rejected", format!("Codex rejected {method}.")));
+                return message
+                    .get("result")
+                    .filter(|_| message.get("error").is_none())
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::new(
+                            6,
+                            "codex_request_rejected",
+                            format!("Codex rejected {method}."),
+                        )
+                    });
             }
         }
         Err(unavailable())
     }
 
     fn write(&mut self, value: Value) -> Result<()> {
-        self.socket.send(Message::text(value.to_string())).map_err(|_| unavailable())
+        self.socket
+            .send(Message::text(value.to_string()))
+            .map_err(|_| unavailable())
     }
 
     fn message(&mut self) -> Result<Option<Value>> {
         match self.socket.read() {
-            Ok(Message::Text(text)) => serde_json::from_str(&text).map(Some).map_err(|_| unavailable()),
+            Ok(Message::Text(text)) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|_| unavailable()),
             Ok(Message::Close(_)) => Err(unavailable()),
-            Ok(Message::Ping(_)) => { self.socket.flush().map_err(|_| unavailable())?; Ok(None) }
+            Ok(Message::Ping(_)) => {
+                self.socket.flush().map_err(|_| unavailable())?;
+                Ok(None)
+            }
             Ok(_) => Ok(None),
-            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Ok(None),
+            Err(tungstenite::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(None)
+            }
             Err(_) => Err(unavailable()),
         }
     }
 }
 
 fn unavailable() -> Error {
-    Error::new(6, "reconnect_required", "The verified Codex App Server connection is unavailable.")
+    Error::new(
+        6,
+        "reconnect_required",
+        "The verified Codex App Server connection is unavailable.",
+    )
+}
+
+struct OwnedProcesses {
+    app: Child,
+    terminal: TerminalTarget,
+    tui: Child,
+}
+
+impl OwnedProcesses {
+    fn stop(mut self) -> Result<()> {
+        self.terminal.stop_owned(&mut self.tui)?;
+        stop_child(&mut self.app)
+    }
+}
+
+fn stop_child(child: &mut Child) -> Result<()> {
+    if child.try_wait().map_err(|_| unavailable())?.is_none() {
+        child.kill().map_err(|_| unavailable())?;
+        child.wait().map_err(|_| unavailable())?;
+    }
+    Ok(())
+}
+
+fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) -> LiveSession {
+    let (commands, incoming) = mpsc::sync_channel(8);
+    let (outgoing, events) = mpsc::sync_channel(16);
+    let thread_id = source.thread_id.clone();
+    let terminal = owned.as_ref().map(|processes| processes.terminal.clone());
+    thread::spawn(move || {
+        let mut active = None;
+        loop {
+            match incoming.try_recv() {
+                Ok(AdapterCommand::Send { command_id, text }) if active.is_none() => {
+                    match begin_turn(&mut rpc, &thread_id, &command_id, &text) {
+                        Ok(Some((mut turn, early))) => {
+                            if outgoing
+                                .send(AdapterEvent::Started {
+                                    turn_id: turn.id.clone(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            for event in early {
+                                if let Some(finished) = turn.apply(event) {
+                                    let _ = outgoing.send(finished);
+                                    break;
+                                }
+                            }
+                            if !turn.finished {
+                                active = Some(turn);
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = outgoing.send(AdapterEvent::Busy);
+                        }
+                        Err(error) => {
+                            let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
+                            let _ = outgoing.send(AdapterEvent::ReconnectRequired {
+                                reason: Some(error.message().to_owned()),
+                            });
+                            break;
+                        }
+                    }
+                }
+                Ok(AdapterCommand::Send { .. }) => {
+                    let _ = outgoing.send(AdapterEvent::Busy);
+                }
+                Ok(AdapterCommand::Interrupt { turn_id }) => {
+                    if let Some(turn) = active.as_mut().filter(|turn| turn.id == turn_id) {
+                        let result = rpc.request_with(
+                            "turn/interrupt",
+                            json!({"threadId":thread_id,"turnId":turn_id}),
+                            |message| {
+                                forward(&thread_id, turn, message, &outgoing);
+                            },
+                        );
+                        if result.is_err() && !turn.finished {
+                            let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
+                            break;
+                        }
+                        if turn.finished {
+                            active = None;
+                        }
+                    }
+                }
+                Ok(AdapterCommand::Stop) => {
+                    if let Some(processes) = owned.take() {
+                        let event = if processes.stop().is_ok() {
+                            AdapterEvent::Stopped
+                        } else {
+                            AdapterEvent::ReconnectRequired { reason: None }
+                        };
+                        let _ = outgoing.send(event);
+                    }
+                    break;
+                }
+                Ok(AdapterCommand::Disconnect) | Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => {}
+            }
+            match rpc.message() {
+                Ok(Some(message)) => {
+                    if let Some(turn) = &mut active {
+                        forward(&thread_id, turn, message, &outgoing);
+                        if turn.finished {
+                            active = None;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let event = if active.is_some() {
+                        AdapterEvent::OutcomeUnknown
+                    } else {
+                        AdapterEvent::ReconnectRequired { reason: None }
+                    };
+                    let _ = outgoing.send(event);
+                    break;
+                }
+            }
+            if let Some(processes) = &mut owned {
+                if processes.app.try_wait().ok().flatten().is_some()
+                    || !processes.terminal.is_live()
+                {
+                    let _ = outgoing.send(if active.is_some() {
+                        AdapterEvent::OutcomeUnknown
+                    } else {
+                        AdapterEvent::ReconnectRequired { reason: None }
+                    });
+                    break;
+                }
+            }
+        }
+        if let Some(processes) = owned {
+            // Keep the actual child handles available for explicit Stop after a channel failure.
+            let _ = outgoing.send(AdapterEvent::ReconnectRequired { reason: None });
+            while let Ok(command) = incoming.recv() {
+                if matches!(command, AdapterCommand::Stop) {
+                    let event = if processes.stop().is_ok() {
+                        AdapterEvent::Stopped
+                    } else {
+                        AdapterEvent::ReconnectRequired { reason: None }
+                    };
+                    let _ = outgoing.send(event);
+                    break;
+                }
+            }
+        }
+    });
+    LiveSession {
+        source,
+        terminal,
+        commands,
+        events,
+    }
+}
+
+fn begin_turn(
+    rpc: &mut Rpc,
+    thread: &str,
+    command: &str,
+    text: &str,
+) -> Result<Option<(Turn, Vec<TurnEvent>)>> {
+    let snapshot = rpc.request(
+        "thread/read",
+        json!({"threadId":thread,"includeTurns":false}),
+    )?;
+    if read_thread_id(&snapshot)? != thread || snapshot["thread"]["ephemeral"] != false {
+        return Err(wrong_thread());
+    }
+    match snapshot["thread"]["status"]["type"].as_str() {
+        Some("idle") => {}
+        Some("active") => return Ok(None),
+        _ => return Err(wrong_thread()),
+    }
+    let mut early = EarlyEvents::default();
+    let staged = rpc.request_with(
+        "thread/queue/add",
+        json!({
+            "threadId":thread,"clientUserMessageId":command,
+            "input":[{"type":"text","text":text}],
+        }),
+        |message| early.observe(thread, message),
+    )?;
+    let submission = &staged["queuedSubmission"];
+    let queued_id = submission["id"]
+        .as_str()
+        .filter(|id| {
+            !id.is_empty() && id.len() <= 128 && submission["clientUserMessageId"] == command
+        })
+        .ok_or_else(|| Error::protocol("The Codex queue receipt did not identify this message."))?;
+    if let Some(id) = early.started_by(command) {
+        return Ok(Some(early.confirm(id, command)));
+    }
+
+    let start = rpc.request_with(
+        "thread/queue/start",
+        json!({"threadId":thread,"queuedSubmissionId":queued_id}),
+        |message| early.observe(thread, message),
+    );
+    let id = match start {
+        Ok(result) => {
+            let id = result["turn"]["id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 128)
+                .ok_or_else(|| {
+                    Error::protocol("The Codex start receipt did not identify a turn.")
+                })?;
+            if result["turn"]["status"] != "inProgress" {
+                return Err(Error::protocol(
+                    "The Codex start receipt did not report an in-progress turn.",
+                ));
+            }
+            id.to_owned()
+        }
+        Err(error) => {
+            // The terminal can consume the same queued item first. Prove which turn
+            // started via its fresh start notification and persisted client message ID.
+            if let Some(id) = early.started_by(command) {
+                return Ok(Some(early.confirm(id, command)));
+            }
+
+            // A successful delete of our still-queued entry proves that it did not start.
+            let deleted = rpc.request_with(
+                "thread/queue/delete",
+                json!({"threadId":thread,"queuedSubmissionId":queued_id}),
+                |message| early.observe(thread, message),
+            );
+            if deleted.is_ok_and(|reply| reply["deleted"] == true) {
+                return Ok(None);
+            }
+            let deadline = Instant::now() + CALL_TIMEOUT;
+            loop {
+                if let Some(id) = early.started_by(command) {
+                    break id;
+                }
+                if early.overflow || Instant::now() >= deadline {
+                    return Err(error);
+                }
+                if let Some(message) = rpc.message()? {
+                    early.observe(thread, message);
+                }
+            }
+        }
+    };
+    Ok(Some(early.confirm(id, command)))
+}
+
+#[derive(Default)]
+struct EarlyEvents {
+    events: Vec<TurnEvent>,
+    bytes: usize,
+    overflow: bool,
+}
+
+impl EarlyEvents {
+    fn observe(&mut self, thread: &str, message: Value) {
+        if let Some(event) = TurnEvent::read(thread, &message) {
+            self.bytes += event.bytes();
+            if self.events.len() >= 128 || self.bytes > RECEIPT_LIMIT {
+                self.overflow = true;
+            } else if !self.overflow {
+                self.events.push(event);
+            }
+        }
+    }
+
+    fn started_by(&self, command: &str) -> Option<String> {
+        if self.overflow {
+            return None;
+        }
+        let mut matching = self.events.iter().filter(|event| {
+            matches!(
+                &event.detail, TurnDetail::User { client_id: Some(id) } if id == command
+            )
+        });
+        let first = &matching.next()?.turn_id;
+        if matching.any(|event| &event.turn_id != first)
+            || !self
+                .events
+                .iter()
+                .any(|event| &event.turn_id == first && matches!(event.detail, TurnDetail::Started))
+        {
+            return None;
+        }
+        Some(first.clone())
+    }
+
+    fn confirm(self, id: String, command: &str) -> (Turn, Vec<TurnEvent>) {
+        (
+            Turn {
+                id,
+                command: command.to_owned(),
+                assistant: Vec::new(),
+                received_remote_input: false,
+                contaminated: self.overflow,
+                finished: false,
+            },
+            self.events,
+        )
+    }
+}
+
+struct Turn {
+    id: String,
+    command: String,
+    assistant: Vec<AssistantItem>,
+    received_remote_input: bool,
+    contaminated: bool,
+    finished: bool,
+}
+
+struct AssistantItem {
+    id: String,
+    text: String,
+    complete: bool,
+}
+
+struct TurnEvent {
+    turn_id: String,
+    detail: TurnDetail,
+}
+
+enum TurnDetail {
+    Started,
+    Delta { item_id: String, text: String },
+    Message { item_id: String, text: String },
+    User { client_id: Option<String> },
+    Completed(TurnStatus),
+}
+
+impl TurnEvent {
+    fn read(thread: &str, message: &Value) -> Option<Self> {
+        let params = &message["params"];
+        if params["threadId"].as_str()? != thread || message.get("id").is_some() {
+            return None;
+        }
+        let item = &params["item"];
+        let (turn_id, detail) = match message["method"].as_str()? {
+            "item/agentMessage/delta" => (
+                params["turnId"].as_str()?,
+                TurnDetail::Delta {
+                    item_id: params["itemId"].as_str()?.to_owned(),
+                    text: params["delta"].as_str()?.to_owned(),
+                },
+            ),
+            "item/completed" if item["type"] == "agentMessage" => (
+                params["turnId"].as_str()?,
+                TurnDetail::Message {
+                    item_id: item["id"].as_str()?.to_owned(),
+                    text: item["text"].as_str()?.to_owned(),
+                },
+            ),
+            "item/completed" if item["type"] == "userMessage" => (
+                params["turnId"].as_str()?,
+                TurnDetail::User {
+                    client_id: item["clientId"].as_str().map(str::to_owned),
+                },
+            ),
+            "turn/started" => (params["turn"]["id"].as_str()?, TurnDetail::Started),
+            "turn/completed" => {
+                let turn = &params["turn"];
+                let status = match turn["status"].as_str()? {
+                    "completed" => TurnStatus::Completed,
+                    "interrupted" => TurnStatus::Interrupted,
+                    "failed" => TurnStatus::Failed,
+                    _ => return None,
+                };
+                (turn["id"].as_str()?, TurnDetail::Completed(status))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            turn_id: turn_id.to_owned(),
+            detail,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.turn_id.len()
+            + match &self.detail {
+                TurnDetail::Delta { item_id, text } | TurnDetail::Message { item_id, text } => {
+                    item_id.len() + text.len()
+                }
+                TurnDetail::User { client_id } => client_id.as_ref().map_or(0, String::len),
+                TurnDetail::Started | TurnDetail::Completed(_) => 0,
+            }
+    }
+}
+
+impl Turn {
+    fn apply(&mut self, event: TurnEvent) -> Option<AdapterEvent> {
+        if event.turn_id != self.id || self.finished {
+            return None;
+        }
+        match event.detail {
+            TurnDetail::Started => {}
+            TurnDetail::Delta { item_id, text } => self.append(item_id, text, false),
+            TurnDetail::Message { item_id, text } => self.append(item_id, text, true),
+            TurnDetail::User { client_id } => {
+                if client_id.as_deref() == Some(self.command.as_str()) {
+                    self.received_remote_input = true;
+                } else {
+                    self.contaminated = true;
+                }
+            }
+            TurnDetail::Completed(status) => {
+                self.finished = true;
+                if !self.received_remote_input || self.contaminated {
+                    return Some(AdapterEvent::OutcomeUnknown);
+                }
+                let text = self
+                    .assistant
+                    .drain(..)
+                    .map(|item| item.text)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                return Some(AdapterEvent::Finished {
+                    turn_id: self.id.clone(),
+                    text,
+                    status,
+                });
+            }
+        }
+        None
+    }
+
+    fn append(&mut self, id: String, text: String, final_text: bool) {
+        let current = self
+            .assistant
+            .iter()
+            .map(|item| item.text.len())
+            .sum::<usize>();
+        if self.contaminated
+            || self.assistant.len() >= 128
+            || id.len() > 128
+            || current + text.len() + 256 > RECEIPT_LIMIT
+        {
+            self.contaminated = true;
+            self.assistant.clear();
+            return;
+        }
+        if let Some(item) = self.assistant.iter_mut().find(|item| item.id == id) {
+            if final_text {
+                item.text = text;
+                item.complete = true;
+            } else if !item.complete {
+                item.text.push_str(&text);
+            }
+        } else {
+            self.assistant.push(AssistantItem {
+                id,
+                text,
+                complete: final_text,
+            });
+        }
+    }
+}
+
+fn forward(thread: &str, turn: &mut Turn, message: Value, outgoing: &SyncSender<AdapterEvent>) {
+    if let Some(event) = TurnEvent::read(thread, &message)
+        && let Some(event) = turn.apply(event)
+    {
+        let _ = outgoing.send(event);
+    }
 }
