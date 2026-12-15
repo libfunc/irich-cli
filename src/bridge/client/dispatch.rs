@@ -215,6 +215,7 @@ pub(in crate::bridge) fn drive(
     let mut next_catalog = Instant::now();
     let mut catalog_running = false;
     let mut known_offers = BTreeSet::new();
+    let mut previews = BTreeMap::new();
     let (job_tx, job_rx) = mpsc::channel::<JobResult>();
     let mut jobs = BTreeSet::new();
     let mut tools = tools::BridgeTools::new(client, identity)?;
@@ -294,6 +295,9 @@ pub(in crate::bridge) fn drive(
             }
         }
         for frame in journal.project_spool(client.state, &bindings)? {
+            socket.send(&frame)?;
+        }
+        for frame in journal.project_previews(client.state, &bindings, &mut previews)? {
             socket.send(&frame)?;
         }
         tools.poll(socket, journal, &bindings)?;
@@ -610,13 +614,14 @@ fn publish_catalog(
                     .ok()
             })
             .ok_or_else(|| Error::local("The local offer has an invalid expiration."))?;
-        let mut frame = Frame::new(
-            "conversation_offer",
-            json!({
-                "agent_id":offer.agent_id,"source_id":state.offer_source_id(&offer)?,"label":offer.source.agent.name,
-                "profile":offer.source.agent.mode,"expires_at":timestamp
-            }),
-        )?;
+        let mut payload = json!({
+            "agent_id":offer.agent_id,"source_id":state.offer_source_id(&offer)?,"label":offer.source.agent.name,
+            "profile":offer.source.agent.mode,"expires_at":timestamp
+        });
+        if let Some(profile) = &offer.source.source.profile {
+            payload["access"] = json!(profile.local_access());
+        }
+        let mut frame = Frame::new("conversation_offer", payload)?;
         frame.id.clone_from(&offer.id);
         socket.send(&frame)?;
         known_offers.insert(offer.id);
@@ -636,12 +641,18 @@ fn queue_catalog(
                 && !journal.pending_agent(&agent.id)
                 && journal.acknowledged_agents.get(&agent.id).is_none_or(|known| *known <= agent.revision))
             .filter_map(|(agent, cap)| {
-                let announcement = json!({
+                let mut announcement = json!({
                 "id":agent.id,"name":agent.name,"harness":agent.harness,"version":cap.version.as_deref().unwrap_or("unavailable"),
                 "workspace_alias":agent.workspace_alias,"profile":agent.mode,"profile_revision":agent.revision.to_string(),
                 "capabilities":{"new":cap.new,"attach_live":cap.attach_live,"resume_same":cap.resume_same,"terminal":cap.terminal,
                     "correlate_turns":cap.correlate_turns,"approvals":cap.approvals,"interrupt":cap.interrupt,"profiles":cap.profiles},
                 });
+                if let Some(model) = &agent.model {
+                    announcement["model"] = json!(adapters::display_model(model).unwrap_or_else(|| "Fixed on device".into()));
+                }
+                if let Some(access) = &cap.custom_access {
+                    announcement["custom_access"] = json!(access);
+                }
                 (journal.acknowledged_catalog.get(&agent.id) != Some(&announcement)).then_some(announcement)
             }).collect();
         if !announcements.is_empty() {

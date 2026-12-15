@@ -11,7 +11,7 @@ use std::{
 use crate::api::{Error, Result};
 
 use super::{
-    adapters::{AttachSpec, Source},
+    adapters::{AttachSpec, LocalCommandStatus, Source},
     approvals::ApprovalOutcome,
     config::AgentConfig,
     delivery::Deliveries,
@@ -114,6 +114,14 @@ pub struct PendingApproval {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TurnPreview {
+    pub turn_id: String,
+    pub index: u64,
+    pub text: String,
+    pub local_command: Option<LocalCommandStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionRecord {
     pub version: u16,
     pub context: JournalContext,
@@ -142,6 +150,8 @@ pub struct SessionRecord {
     #[serde(skip)]
     pub local_path: Option<PathBuf>,
     pub pending: Option<PendingCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<TurnPreview>,
     pub pending_approval: Option<PendingApproval>,
     #[serde(default)]
     pub stop_command_id: Option<String>,
@@ -201,6 +211,12 @@ pub struct Offer {
     pub profile_revision: u64,
     pub expires_at: u64,
     pub source: AttachSpec,
+}
+
+impl Offer {
+    pub fn code(&self) -> &str {
+        self.id.get(..8).unwrap_or(&self.id)
+    }
 }
 
 pub fn random_id() -> Result<String> {

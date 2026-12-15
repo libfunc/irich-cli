@@ -309,6 +309,8 @@ fn installed_version(harness: Harness) -> Option<String> {
 fn offer_summary(offer: &Offer) -> Value {
     json!({
         "id": offer.id,
+        "code": offer.code(),
+        "access": offer.source.source.profile.as_ref().map(adapters::EffectiveProfile::local_access),
         "agent_id": offer.agent_id,
         "profile_revision": offer.profile_revision.to_string(),
         "expires_at": offer.expires_at,

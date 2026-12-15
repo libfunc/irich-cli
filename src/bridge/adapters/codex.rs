@@ -26,6 +26,8 @@ use crate::{
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const RECEIPT_LIMIT: usize = 256 * 1024;
+const PREVIEW_LIMIT: usize = 32 * 1024;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
 // A 256 KiB UTF-8 answer can take more than 1 MiB after JSON escaping.
 const APP_SERVER_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
 // Before the start receipt we can hold the deltas and the final copy together.
@@ -94,6 +96,17 @@ impl Adapter for Codex {
         }
         if cfg.mode == ProfileMode::Custom {
             capabilities.attach_live = capabilities.login == Some(true);
+            if let Ok(config) = server.rpc.request(
+                "config/read",
+                json!({"cwd":cfg.workspace,"includeLayers":false}),
+            ) {
+                let config = &config["config"];
+                capabilities.custom_access = Some(super::LocalAccess::describe(
+                    config["sandbox_mode"].as_str().unwrap_or_default(),
+                    config["approval_policy"].as_str().unwrap_or_default(),
+                    cfg.model.as_deref().or_else(|| config["model"].as_str()),
+                ));
+            }
             capabilities.issues.push(
                 "Custom policy and queue support are checked on the selected conversation.".into(),
             );
@@ -143,13 +156,14 @@ impl Adapter for Codex {
             return Err(login_required());
         }
         rpc.check_queue(thread)?;
+        let profile = attached_profile(&mut rpc, cfg, thread)?;
         Ok(AttachSpec {
             agent: cfg.clone(),
             source: Source {
                 thread_id: thread.to_owned(),
                 socket,
                 process,
-                profile: None,
+                profile: Some(profile),
                 tools: None,
             },
         })
@@ -329,19 +343,17 @@ impl Adapter for Codex {
             return Err(login_required());
         }
         rpc.check_queue(&source.thread_id)?;
-        let response = rpc.request(
-            "thread/resume",
-            json!({
-                "threadId": source.thread_id,
-                "excludeTurns": true,
-            }),
-        )?;
-        if read_thread_id(&response)? != source.thread_id {
-            return Err(wrong_thread());
+        let profile = attached_profile(&mut rpc, &spec.agent, &source.thread_id)?;
+        if source
+            .profile
+            .as_ref()
+            .is_some_and(|offered| offered != &profile)
+        {
+            return Err(profile_error(
+                "The local conversation settings changed. Share it again.",
+            ));
         }
-        rpc.require_loaded(&source.thread_id, true)?;
-        source.profile =
-            Some(Policy::new(&spec.agent, &[])?.effective_profile(&spec.agent, &response, true)?);
+        source.profile = Some(profile);
         Ok(run_adapter(rpc, spec.source, None))
     }
 
@@ -418,6 +430,18 @@ impl Adapter for Codex {
         let server_result = source.process.stop_recovered();
         terminal_result.and(server_result)
     }
+}
+
+fn attached_profile(rpc: &mut Rpc, cfg: &AgentConfig, thread: &str) -> Result<EffectiveProfile> {
+    let response = rpc.request(
+        "thread/resume",
+        json!({"threadId":thread,"excludeTurns":true}),
+    )?;
+    if read_thread_id(&response)? != thread {
+        return Err(wrong_thread());
+    }
+    rpc.require_loaded(thread, true)?;
+    Policy::new(cfg, &[])?.effective_profile(cfg, &response, true)
 }
 
 fn managed_tools(mode: ProfileMode) -> Vec<Value> {
@@ -1349,12 +1373,13 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                     break;
                 }
             }
-            if let Some(turn) = &mut active
-                && turn.approval.as_ref().is_some_and(OpenApproval::expired)
-            {
-                let approval = turn.approval.take().expect("the expired approval");
-                let status = approval.timeout_outcome();
-                let _ = outgoing.send(approval.resolved(&turn.id, status));
+            if let Some(turn) = &mut active {
+                turn.publish_preview(&outgoing);
+                if turn.approval.as_ref().is_some_and(OpenApproval::expired) {
+                    let approval = turn.approval.take().expect("the expired approval");
+                    let status = approval.timeout_outcome();
+                    let _ = outgoing.send(approval.resolved(&turn.id, status));
+                }
             }
             if let Some(processes) = &mut owned
                 && !processes.live()
@@ -1630,6 +1655,9 @@ impl EarlyEvents {
                 contaminated: self.overflow,
                 finished: false,
                 approval: None,
+                local_command: None,
+                preview_changed: false,
+                preview_sent: None,
             },
             self.events,
         )
@@ -1644,6 +1672,9 @@ struct Turn {
     contaminated: bool,
     finished: bool,
     approval: Option<OpenApproval>,
+    local_command: Option<super::LocalCommandStatus>,
+    preview_changed: bool,
+    preview_sent: Option<Instant>,
 }
 
 struct AssistantItem {
@@ -1662,6 +1693,8 @@ enum TurnDetail {
     Delta { item_id: String, text: String },
     Message { item_id: String, text: String },
     User { client_id: Option<String> },
+    UserStarted { client_id: Option<String> },
+    CommandStarted,
     Completed(TurnStatus),
     Approval(CodexRequest),
     NativeApprovalClosed(Value),
@@ -1696,6 +1729,15 @@ impl TurnEvent {
                     text: item["text"].as_str()?.to_owned(),
                 },
             ),
+            "item/started" if item["type"] == "userMessage" => (
+                params["turnId"].as_str()?,
+                TurnDetail::UserStarted {
+                    client_id: item["clientId"].as_str().map(str::to_owned),
+                },
+            ),
+            "item/started" if item["type"] == "commandExecution" => {
+                (params["turnId"].as_str()?, TurnDetail::CommandStarted)
+            }
             "item/completed" if item["type"] == "userMessage" => (
                 params["turnId"].as_str()?,
                 TurnDetail::User {
@@ -1738,8 +1780,10 @@ impl TurnEvent {
                 TurnDetail::Delta { item_id, text } | TurnDetail::Message { item_id, text } => {
                     item_id.len() + text.len()
                 }
-                TurnDetail::User { client_id } => client_id.as_ref().map_or(0, String::len),
-                TurnDetail::Started | TurnDetail::Completed(_) => 0,
+                TurnDetail::User { client_id } | TurnDetail::UserStarted { client_id } => {
+                    client_id.as_ref().map_or(0, String::len)
+                }
+                TurnDetail::Started | TurnDetail::Completed(_) | TurnDetail::CommandStarted => 0,
                 TurnDetail::Approval(request) => request.bytes(),
                 TurnDetail::NativeApprovalClosed(id) => id.to_string().len(),
                 TurnDetail::CommandResult { item_id, status } => item_id.len() + status.len(),
@@ -1773,8 +1817,19 @@ impl Turn {
                 if client_id.as_deref() == Some(self.command.as_str()) {
                     self.received_remote_input = true;
                 } else {
-                    self.contaminated = true;
-                    self.close_approval(outgoing);
+                    self.lose_attribution(outgoing);
+                }
+            }
+            TurnDetail::UserStarted { client_id } => {
+                if self.received_remote_input && client_id.as_deref() != Some(self.command.as_str())
+                {
+                    self.lose_attribution(outgoing);
+                }
+            }
+            TurnDetail::CommandStarted => {
+                if self.is_remote() {
+                    self.local_command = Some(super::LocalCommandStatus::Working);
+                    self.preview_changed = true;
                 }
             }
             TurnDetail::Approval(request) => {
@@ -1790,6 +1845,17 @@ impl Turn {
                 }
             }
             TurnDetail::CommandResult { item_id, status } => {
+                if self.is_remote() {
+                    let progress = match status.as_str() {
+                        "completed" => Some(super::LocalCommandStatus::Complete),
+                        "failed" | "declined" => Some(super::LocalCommandStatus::Failed),
+                        _ => None,
+                    };
+                    if let Some(progress) = progress {
+                        self.local_command = Some(progress);
+                        self.preview_changed = true;
+                    }
+                }
                 if let Some(status) = self
                     .approval
                     .as_ref()
@@ -1817,8 +1883,61 @@ impl Turn {
                     turn_id: self.id.clone(),
                     text,
                     status,
+                    local_command: self
+                        .local_command
+                        .filter(|step| *step != super::LocalCommandStatus::Working),
                 });
             }
+        }
+    }
+
+    fn lose_attribution(&mut self, outgoing: &SyncSender<AdapterEvent>) {
+        self.contaminated = true;
+        self.assistant.clear();
+        self.local_command = None;
+        self.preview_changed = self.preview_sent.is_some();
+        self.close_approval(outgoing);
+    }
+
+    fn publish_preview(&mut self, outgoing: &SyncSender<AdapterEvent>) {
+        if !self.preview_changed {
+            return;
+        }
+        let mut text = String::new();
+        if !self.contaminated {
+            if !self.is_remote()
+                || self
+                    .preview_sent
+                    .is_some_and(|sent| sent.elapsed() < PREVIEW_INTERVAL)
+            {
+                return;
+            }
+            for item in &self.assistant {
+                if !text.is_empty() {
+                    if text.len() + 2 >= PREVIEW_LIMIT {
+                        break;
+                    }
+                    text.push_str("\n\n");
+                }
+                let mut end = item.text.len().min(PREVIEW_LIMIT - text.len());
+                while !item.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.push_str(&item.text[..end]);
+                if end < item.text.len() {
+                    break;
+                }
+            }
+        }
+        let event = AdapterEvent::Preview {
+            turn_id: self.id.clone(),
+            text,
+            local_command: self.local_command,
+        };
+        // A slow viewer can miss a preview. The next snapshot and final result are independent.
+        if outgoing.try_send(event).is_ok() {
+            self.preview_changed = false;
+            self.preview_sent = Some(Instant::now());
         }
     }
 
@@ -1830,7 +1949,7 @@ impl Turn {
     }
 
     fn append(&mut self, id: String, text: String, final_text: bool) {
-        if self.contaminated {
+        if !self.is_remote() {
             return;
         }
         let existing = self.assistant.iter().position(|item| item.id == id);
@@ -1854,9 +1973,12 @@ impl Turn {
         {
             self.contaminated = true;
             self.assistant.clear();
+            self.local_command = None;
+            self.preview_changed = self.preview_sent.is_some();
             return;
         }
 
+        self.preview_changed = true;
         if let Some(index) = existing {
             let item = &mut self.assistant[index];
             if final_text {

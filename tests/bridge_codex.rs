@@ -123,6 +123,7 @@ mod codex {
         LostStart,
         AutoStart,
         ReceiptLimit,
+        Streaming,
         Approval,
         Contaminated,
         OverriddenPolicy,
@@ -262,10 +263,29 @@ mod codex {
             .unwrap();
         let mut awaiting_approval = false;
         let mut ready_to_emit_idle_tool = false;
+        let mut waiting_to_finish = false;
         while !stop.load(Ordering::Relaxed) {
             if awaiting_approval && local_deny.load(Ordering::Acquire) {
                 resolve_approval(&mut ws, false);
                 awaiting_approval = false;
+            }
+            if waiting_to_finish && local_deny.load(Ordering::Acquire) {
+                waiting_to_finish = false;
+                for (method, params) in [
+                    (
+                        "item/completed",
+                        json!({"threadId":REQUESTED,"turnId":REMOTE,"item":{
+                            "id":"shell-stream","type":"commandExecution","status":"completed","command":"hidden local command","aggregatedOutput":"hidden local output"
+                        }}),
+                    ),
+                    (
+                        "turn/completed",
+                        json!({"threadId":REQUESTED,"turn":{"id":REMOTE,"status":"completed"}}),
+                    ),
+                ] {
+                    ws.send(Message::text(event(method, params).to_string()))
+                        .unwrap();
+                }
             }
             if ready_to_emit_idle_tool && local_deny.swap(false, Ordering::AcqRel) {
                 ws.send(Message::text(
@@ -488,6 +508,17 @@ mod codex {
                     );
                     ws.send(Message::text(chunk.to_string())).unwrap();
                 }
+                if mode == ReplyMode::Streaming {
+                    let command = event(
+                        "item/started",
+                        json!({"threadId":REQUESTED,"turnId":REMOTE,"item":{
+                            "id":"shell-stream","type":"commandExecution","status":"inProgress","command":"hidden local command"
+                        }}),
+                    );
+                    ws.send(Message::text(command.to_string())).unwrap();
+                    waiting_to_finish = true;
+                    continue;
+                }
                 if mode == ReplyMode::Approval {
                     for (id, turn) in [(NATIVE_APPROVAL + 1, LOCAL), (NATIVE_APPROVAL, REMOTE)] {
                         ws.send(Message::text(json!({
@@ -621,6 +652,9 @@ mod codex {
             .path();
         let share_record = || {
             let offer = success(share(config.path(), &app.socket, REQUESTED));
+            assert_eq!(offer["code"], &offer["id"].as_str().unwrap()[..8]);
+            assert_eq!(offer["access"]["sandbox"], "read_only");
+            assert_eq!(offer["access"]["model"], "fixture-model");
             record(
                 &root
                     .join("offers")
@@ -1176,16 +1210,74 @@ mod codex {
         );
         assert_eq!(stopped["state"], "disconnected");
         assert!(!external.killed());
+        let calls = external.calls.lock().unwrap();
+        let reads: Vec<_> = calls
+            .iter()
+            .filter(|call| call["method"] == "thread/resume")
+            .collect();
         assert_eq!(
-            external
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call["method"] == "thread/resume")
-                .count(),
-            1
+            reads.len(),
+            3,
+            "two offered profiles are verified and one is connected"
         );
+        assert!(
+            reads
+                .iter()
+                .all(|call| call["params"] == json!({"threadId":REQUESTED,"excludeTurns":true}))
+        );
+    }
+
+    #[test]
+    fn codex_streams_an_attributed_preview_and_persists_safe_progress() {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let app = App::spawn(ReplyMode::Streaming);
+        add(config.path(), workspace.path(), &app.home);
+        let offer = success(share(config.path(), &app.socket, REQUESTED));
+        let attached = success(
+            bridge(config.path())
+                .args(["connect", offer["id"].as_str().unwrap()])
+                .output()
+                .unwrap(),
+        );
+        let session = attached["session_id"].as_str().unwrap();
+        let _cleanup = ExternalConnection {
+            config: config.path(),
+            id: session,
+        };
+        let path = record_path(config.path(), session);
+        let attached = record(&path);
+        request(
+            &attached,
+            json!({"type":"dispatch","command":{
+                "type":"send","id":COMMAND,"turn_id":TURN,"text":"website prompt"
+            }}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = record(&path);
+            let preview = &snapshot["preview"];
+            if preview["local_command"] == "working" {
+                assert_eq!(preview["turn_id"], TURN);
+                assert_eq!(preview["text"], "early reply");
+                assert!(!preview.to_string().contains("hidden local"));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "No verified preview before completion: {preview}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        app.local_deny.store(true, Ordering::Release);
+        let events = poll_until(&attached, "completed");
+        let text = events.to_string();
+        assert!(!text.contains("hidden local"));
+        assert!(!text.contains("private chain"));
+        let completed = events["events"].as_array().unwrap().last().unwrap();
+        assert_eq!(completed["event"]["text"], "early reply");
+        assert_eq!(completed["event"]["local_command"], "complete");
+        assert!(record(&path)["preview"].is_null());
     }
 
     #[test]

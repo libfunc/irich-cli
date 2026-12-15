@@ -18,13 +18,17 @@ use std::{
 use crate::api::{Error, Result};
 
 use super::{
-    adapters::{self, AdapterCommand, AdapterEvent, LaunchSpec, LiveSession, Source, TurnStatus},
+    adapters::{
+        self, AdapterCommand, AdapterEvent, LaunchSpec, LiveSession, LocalCommandStatus, Source,
+        TurnStatus,
+    },
     approvals::{ApprovalOutcome, Decision, Prompt},
     config::{AgentConfig, StateDir},
     delivery::{Deliveries, Delivery},
     journal::{
         self, Binding, CommandStage, ControlIdentity, JournalContext, Offer, Ownership,
-        PendingApproval, PendingCommand, RecordedOutcome, SessionRecord, Stage, VERSION,
+        PendingApproval, PendingCommand, RecordedOutcome, SessionRecord, Stage, TurnPreview,
+        VERSION,
     },
     terminal::{ProcessIdentity, SocketIdentity, owner_uid},
 };
@@ -97,6 +101,8 @@ pub enum SessionEvent {
         harness_turn_id: String,
         text: String,
         status: TurnStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_command: Option<LocalCommandStatus>,
     },
     Busy {
         id: String,
@@ -574,6 +580,7 @@ impl StateDir {
             deliveries: Deliveries::default(),
             local_path: None,
             pending: None,
+            preview: None,
             pending_approval: None,
             stop_command_id: None,
             completed_command_ids: Vec::new(),
@@ -1298,6 +1305,7 @@ impl Worker {
                     return Ok(SessionEvent::Busy { id });
                 }
                 let mut next = record.clone();
+                next.preview = None;
                 next.pending = Some(PendingCommand {
                     id: id.clone(),
                     turn_id,
@@ -1475,6 +1483,7 @@ impl Worker {
     }
 
     fn unknown(&mut self, record: &mut SessionRecord, path: &Path) -> Result<()> {
+        record.preview = None;
         self.lose_approval(record, path)?;
         if let Some(pending) = &mut record.pending
             && !matches!(
@@ -1608,15 +1617,46 @@ impl Worker {
                         )?;
                     }
                 }
+                Ok(AdapterEvent::Preview {
+                    turn_id,
+                    text,
+                    local_command,
+                }) => {
+                    if record.stage == Stage::Ready
+                        && let Some(pending) = record.pending.as_ref().filter(|pending| {
+                            pending.stage == CommandStage::Accepted
+                                && pending.harness_turn_id.as_deref() == Some(&turn_id)
+                        })
+                    {
+                        if record.preview.as_ref().is_some_and(|previous| {
+                            previous.text == text && previous.local_command == local_command
+                        }) {
+                            continue;
+                        }
+                        let index = record
+                            .preview
+                            .as_ref()
+                            .map_or(0, |previous| previous.index + 1);
+                        record.preview = Some(TurnPreview {
+                            turn_id: pending.turn_id.clone(),
+                            index,
+                            text,
+                            local_command,
+                        });
+                        record.save(path)?;
+                    }
+                }
                 Ok(AdapterEvent::Finished {
                     turn_id,
                     text,
                     status,
+                    local_command,
                 }) => {
                     if let Some(pending) = record.pending.as_ref().filter(|pending| {
                         pending.harness_turn_id.as_deref() == Some(&turn_id)
                             && pending.stage == CommandStage::Accepted
                     }) {
+                        record.preview = None;
                         record.enqueue(
                             path,
                             SessionEvent::Completed {
@@ -1625,6 +1665,7 @@ impl Worker {
                                 harness_turn_id: turn_id,
                                 text,
                                 status,
+                                local_command,
                             },
                         )?;
                     }
@@ -1933,6 +1974,7 @@ mod tests {
             deliveries: Deliveries::default(),
             local_path: None,
             pending: None,
+            preview: None,
             pending_approval: None,
             stop_command_id: None,
             completed_command_ids: Vec::new(),
@@ -2241,6 +2283,7 @@ mod tests {
                 turn_id: "attributed-turn".into(),
                 text: "attributed i.rich reply awaiting receipt".into(),
                 status: TurnStatus::Completed,
+                local_command: None,
             })
             .unwrap();
 

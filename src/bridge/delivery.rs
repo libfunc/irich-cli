@@ -176,9 +176,10 @@ impl SessionRecord {
 }
 
 use super::{
+    adapters::LocalCommandStatus,
     client::{Address, Frame, Pending, RelayBinding},
     config::StateDir,
-    journal,
+    journal::{self, CommandStage, Stage},
     session::SessionCommand,
 };
 use serde_json::{Value, json};
@@ -391,6 +392,64 @@ impl RelayJournal {
         self.retire(index, false)
     }
 
+    pub(super) fn project_previews(
+        &self,
+        state: &StateDir,
+        bindings: &[RelayBinding],
+        sent: &mut BTreeMap<String, (String, u64)>,
+    ) -> Result<Vec<Frame>> {
+        sent.retain(|session, (turn, _)| {
+            bindings.iter().any(|binding| {
+                binding.address.session_id == *session && binding.turn_id.as_deref() == Some(turn)
+            })
+        });
+        let mut frames = Vec::new();
+        for binding in bindings {
+            let Some(turn) = binding.turn_id.as_deref() else {
+                continue;
+            };
+            if !self.current_turn_revision(turn, &binding.address) {
+                continue;
+            }
+            let Some(record) = self.scoped_record(state, binding) else {
+                continue;
+            };
+            if record.stage != Stage::Ready
+                || record.binding.revision.to_string() != binding.address.revision
+                || !record.pending.as_ref().is_some_and(|pending| {
+                    pending.turn_id == turn && pending.stage == CommandStage::Accepted
+                })
+                || !record
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.process.is_live())
+            {
+                continue;
+            }
+            let Some(preview) = record.preview.filter(|preview| preview.turn_id == turn) else {
+                continue;
+            };
+            let session = &binding.address.session_id;
+            if sent.get(session).is_some_and(|(last_turn, last_index)| {
+                last_turn == turn && *last_index >= preview.index
+            }) {
+                continue;
+            }
+            frames.push(addressed(
+                &binding.address,
+                Some(turn),
+                None,
+                "turn_fragment",
+                json!({
+                    "index":preview.index.to_string(),"text":preview.text,"replace":true,
+                    "steps":project_steps(preview.local_command)
+                }),
+            )?);
+            sent.insert(session.clone(), (turn.to_owned(), preview.index));
+        }
+        Ok(frames)
+    }
+
     pub(super) fn project_spool(
         &mut self,
         state: &StateDir,
@@ -485,6 +544,13 @@ pub(super) fn addressed(
     Ok(frame)
 }
 
+fn project_steps(local_command: Option<LocalCommandStatus>) -> Vec<Value> {
+    local_command
+        .into_iter()
+        .map(|status| json!({"label":"Local command", "status":status}))
+        .collect()
+}
+
 fn project(
     commands: &BTreeMap<String, CommandAddress>,
     current: &RelayBinding,
@@ -515,7 +581,7 @@ fn project(
         )
         .map(Some)
     };
-    let turn_result = |id: &str, turn: Option<&str>, outcome: Value, text: &str| {
+    let turn_result = |id: &str, turn: Option<&str>, outcome: Value, text: &str, local_command| {
         commands
             .get(&command_key(&current.address.session_id, id))
             .map(|saved| {
@@ -529,7 +595,7 @@ fn project(
                     turn,
                     None,
                     "turn_result",
-                    json!({"outcome":outcome,"text":text,"steps":[],"results":results}),
+                    json!({"outcome":outcome,"text":text,"steps":project_steps(local_command),"results":results}),
                 )
             })
             .transpose()
@@ -542,15 +608,19 @@ fn project(
             turn_id,
             text,
             status,
+            local_command,
             ..
-        } => turn_result(id, Some(turn_id), json!(status), text),
+        } => turn_result(id, Some(turn_id), json!(status), text, *local_command),
         SessionEvent::Busy { id } => turn_result(
             id,
             None,
             json!("failed"),
             "The selected local conversation is busy.",
+            None,
         ),
-        SessionEvent::OutcomeUnknown { id } => turn_result(id, None, json!("outcome_unknown"), ""),
+        SessionEvent::OutcomeUnknown { id } => {
+            turn_result(id, None, json!("outcome_unknown"), "", None)
+        }
         SessionEvent::ApprovalRequested { turn_id, prompt } => {
             if current.turn_id.as_deref() != Some(turn_id) {
                 return Ok(None);
@@ -753,6 +823,7 @@ mod relay_tests {
             deliveries: Default::default(),
             local_path: None,
             pending: None,
+            preview: None,
             pending_approval: None,
             stop_command_id: None,
             completed_command_ids: Vec::new(),

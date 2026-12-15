@@ -29,15 +29,65 @@ pub struct Capabilities {
     pub approvals: bool,
     pub profiles: Vec<ProfileMode>,
     pub issues: Vec<String>,
+    pub custom_access: Option<LocalAccess>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EffectiveProfile {
     pub mode: ProfileMode,
     pub inherited: bool,
     pub sandbox: String,
     pub approval_policy: String,
     pub model: String,
+}
+
+/// Coarse descriptions only. Native configuration fields and paths stay local.
+#[derive(Debug, Serialize)]
+pub struct LocalAccess {
+    sandbox: &'static str,
+    approvals: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+}
+
+impl LocalAccess {
+    fn describe(sandbox: &str, approvals: &str, model: Option<&str>) -> Self {
+        Self {
+            sandbox: match sandbox {
+                "readOnly" | "read-only" => "read_only",
+                "workspaceWrite" | "workspace-write" | "workspace_read_write" => "workspace_write",
+                "dangerFullAccess" | "danger-full-access" => "full_access",
+                "externalSandbox" | "external-sandbox" => "external",
+                _ => "locally_configured",
+            },
+            approvals: match approvals {
+                "never" => "never",
+                "on-request" => "on_request",
+                "on-failure" => "on_failure",
+                "untrusted" => "untrusted",
+                "local_terminal" => "local_terminal",
+                _ => "locally_configured",
+            },
+            model: model
+                .filter(|name| *name != "locally_configured")
+                .and_then(display_model),
+        }
+    }
+}
+
+impl EffectiveProfile {
+    pub fn local_access(&self) -> LocalAccess {
+        LocalAccess::describe(&self.sandbox, &self.approval_policy, Some(&self.model))
+    }
+}
+
+pub(super) fn display_model(model: &str) -> Option<String> {
+    (!model.is_empty()
+        && model.len() <= 128
+        && model
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':')))
+    .then(|| model.to_owned())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -103,10 +153,16 @@ pub enum AdapterEvent {
     Started {
         turn_id: String,
     },
+    Preview {
+        turn_id: String,
+        text: String,
+        local_command: Option<LocalCommandStatus>,
+    },
     Finished {
         turn_id: String,
         text: String,
         status: TurnStatus,
+        local_command: Option<LocalCommandStatus>,
     },
     Busy,
     ApprovalRequested {
@@ -127,6 +183,14 @@ pub enum AdapterEvent {
     StopFailed {
         reason: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalCommandStatus {
+    Working,
+    Complete,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

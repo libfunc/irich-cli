@@ -46,6 +46,9 @@ impl Adapter for Claude {
             return Ok(result);
         }
         result.protocol = Some("claude-channel-stdio".into());
+        if cfg.mode == ProfileMode::Custom {
+            result.custom_access = Some(effective_profile(cfg, false).local_access());
+        }
         if let Ok(home) = home(cfg) {
             result.login = Some(logged_in(cfg, home));
         } else {
@@ -361,6 +364,7 @@ fn run(endpoint: Endpoint, mut owned: Option<OwnedTerminal>) -> LiveSession {
                             turn_id: reply_id.clone(),
                             text,
                             status: TurnStatus::Completed,
+                            local_command: None,
                         });
                         let _ = endpoint.call(Action::Finish {
                             command_id,
