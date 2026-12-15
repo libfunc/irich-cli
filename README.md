@@ -123,15 +123,30 @@ For a local calculation, allocate an output using the i.rich file tool, write th
 
 Capture the debug executable path from this repository.
 
-```sh
-CLI_BIN=$(CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --test bridge_wire print_connected_test_cli -- --ignored --nocapture \
-    | sed -n '/^\/.*\/irich$/p')
+```bash
+CLI_BIN=$(
+    set -o pipefail
+    CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --test bridge_wire print_connected_test_cli -- --ignored --nocapture \
+        | sed -n '/^\/.*\/irich$/p'
+) || CLI_BIN=
 ```
 
-Run the live fixture from the i.rich `front/` directory.
+Prepare the Research worker from the i.rich `back/` directory. This integration test builds the `target/debug/irich-sql-worker` executable required by the fixture.
 
 ```sh
-IRICH_CONNECTED_TEST_CLI="$CLI_BIN" bash scripts/account-live.sh
+cargo test --locked -p research-engine --test worker --no-run
+```
+
+Run the live fixture from the i.rich `front/` directory in the same shell.
+
+```bash
+(
+    if [ ! -x "${CLI_BIN:-}" ]; then
+        printf 'The CLI integration test did not provide an executable path.\n' >&2
+        exit 1
+    fi
+    IRICH_CONNECTED_TEST_CLI="$CLI_BIN" bash scripts/account-live.sh
+)
 ```
 
 The local fixture opts in with `IRICH_CONNECTED_TEST_VAULT=1`, an absolute temporary `IRICH_CONFIG_DIR`, a `connected-test-…` profile and an `https://localhost:<port>` origin. Bridge HTTP and WSS connect directly to IPv4 loopback with normal TLS validation. Pairing writes the fixture credential to owner-only state under the temporary configuration directory. Use the same settings for `bridge run` and `bridge unpair`. Release builds reject any explicit `IRICH_CONNECTED_TEST_VAULT` before accessing credentials or the network.
