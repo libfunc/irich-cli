@@ -261,6 +261,12 @@ impl Adapter for Codex {
         };
         Ok(run_adapter(rpc, source, owned))
     }
+
+    fn stop_owned(&self, source: &Source, terminal: &TerminalTarget) -> Result<()> {
+        let terminal_result = terminal.stop_recovered();
+        let server_result = source.process.stop_recovered();
+        terminal_result.and(server_result)
+    }
 }
 
 fn version(binary: &Path) -> Result<String> {
@@ -844,10 +850,12 @@ fn stop_child(child: &mut Child) -> Result<()> {
 fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) -> LiveSession {
     let (commands, incoming) = mpsc::sync_channel(8);
     let (outgoing, events) = mpsc::sync_channel(16);
+    let (native_link, operational) = mpsc::channel();
     let thread_id = source.thread_id.clone();
     let terminal = owned.as_ref().map(|processes| processes.terminal.clone());
     thread::spawn(move || {
         let mut active = None;
+        let mut native_link = Some(native_link);
         let mut stop_requested = false;
         loop {
             match incoming.try_recv() {
@@ -876,6 +884,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                             let _ = outgoing.send(AdapterEvent::Busy);
                         }
                         Err(error) => {
+                            native_link.take();
                             let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
                             let _ = outgoing.send(AdapterEvent::ReconnectRequired {
                                 reason: Some(error.message().to_owned()),
@@ -900,6 +909,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                             },
                         );
                         if result.is_err() && !turn.finished {
+                            native_link.take();
                             let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
                             break;
                         }
@@ -920,6 +930,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                         .and_then(|approval| approval.answer(&request_id, decision))
                         && rpc.write(response).is_err()
                     {
+                        native_link.take();
                         let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
                         break;
                     }
@@ -942,6 +953,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                 }
                 Ok(None) => {}
                 Err(_) => {
+                    native_link.take();
                     let event = if active.is_some() {
                         AdapterEvent::OutcomeUnknown
                     } else {
@@ -961,6 +973,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
             if let Some(processes) = &mut owned
                 && !processes.live()
             {
+                native_link.take();
                 let _ = outgoing.send(if active.is_some() {
                     AdapterEvent::OutcomeUnknown
                 } else {
@@ -969,6 +982,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                 break;
             }
         }
+        drop(native_link);
         if let Some(processes) = owned {
             wait_for_stop(processes, stop_requested, incoming, &outgoing);
         }
@@ -980,6 +994,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
         approvals: true,
         commands,
         events,
+        operational,
     }
 }
 

@@ -25,7 +25,12 @@ pub(crate) struct Deliveries {
 
 impl Deliveries {
     fn push(&mut self, position: u64, event: SessionEvent) -> Result<()> {
-        if self.pending.len() >= MAX_BUFFERED_EVENTS {
+        let limit = if matches!(event, SessionEvent::Stopped) {
+            MAX_BUFFERED_EVENTS
+        } else {
+            MAX_BUFFERED_EVENTS - 1
+        };
+        if self.pending.len() >= limit {
             return Err(Error::local("The local delivery queue is full."));
         }
         let entry = Delivery { position, event };
@@ -45,6 +50,10 @@ impl Deliveries {
         self.pending.len() >= PAUSE_AT
     }
 
+    pub fn has_room_before_stop_receipt(&self) -> bool {
+        self.pending.len() < MAX_BUFFERED_EVENTS - 1
+    }
+
     pub fn has_pause_notice(&self) -> bool {
         self.pending
             .iter()
@@ -57,7 +66,7 @@ impl Deliveries {
             .any(|delivery| matches!(delivery.event, SessionEvent::OutcomeUnknown { .. }))
     }
 
-    pub fn batch(&self) -> Result<Vec<Delivery>> {
+    pub(crate) fn batch(&self) -> Result<Vec<Delivery>> {
         let mut bytes = 0;
         let mut batch = Vec::new();
         for delivery in &self.pending {
@@ -110,6 +119,17 @@ impl Deliveries {
 }
 
 impl SessionRecord {
+    pub fn offer_deliveries(&mut self, path: &Path) -> Result<Vec<Delivery>> {
+        let batch = self.deliveries.batch()?;
+        if let Some(last) = batch.last()
+            && last.position > self.last_offered_position
+        {
+            self.last_offered_position = last.position;
+            self.save(path)?;
+        }
+        Ok(batch)
+    }
+
     pub fn enqueue(&mut self, path: &Path, event: SessionEvent) -> Result<()> {
         let position = self
             .last_emitted_position
@@ -126,9 +146,9 @@ impl SessionRecord {
         if position <= self.last_confirmed_position {
             return Ok(());
         }
-        if position > self.last_emitted_position {
+        if position > self.last_offered_position {
             return Err(Error::protocol(
-                "The local delivery position does not exist.",
+                "The local delivery position was not offered.",
             ));
         }
         let mut next = self.clone();

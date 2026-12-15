@@ -275,24 +275,22 @@ fn lifecycle(state: &StateDir, session_id: &str, disconnect: bool) -> Result<Val
     if record.stage == stage {
         return Ok(session_summary(state, &record));
     }
-    let host = state.recover_host(session_id).or_else(|error| {
-        if record
-            .control
-            .as_ref()
-            .is_some_and(|control| control.process.is_live())
-        {
-            Ok(SessionHost::from_record(record))
-        } else {
-            Err(error)
-        }
-    })?;
+    let host = if record
+        .control
+        .as_ref()
+        .is_some_and(|control| control.process.is_live())
+    {
+        SessionHost::from_record(record)
+    } else {
+        state.recover_host(session_id)?
+    };
     let id = journal::random_id()?;
     if disconnect {
         host.dispatch(SessionCommand::Disconnect { id })?;
     } else {
         host.dispatch(SessionCommand::Stop { id })?;
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         let record = state.record(session_id)?;
         if record.stage == stage {

@@ -153,6 +153,9 @@ fn recorded_event(record: &SessionRecord, id: &str) -> Option<SessionEvent> {
         RecordedOutcome::Revoked => SessionEvent::Revoked,
         RecordedOutcome::ContinueInTerminal => SessionEvent::ContinueInTerminal { id },
         RecordedOutcome::Stopped => SessionEvent::Stopped,
+        RecordedOutcome::StopFailed { reason } => SessionEvent::StopFailed {
+            reason: reason.clone(),
+        },
         RecordedOutcome::ApprovalResolved {
             turn_id,
             request_id,
@@ -258,6 +261,12 @@ impl SessionHost {
                 && let SessionCommand::Revoke { id } = &command
             {
                 require_id(id)?;
+                let owner = Self::from_record(record);
+                if let Ok(Reply::Event { event }) = owner.request(RequestAction::Dispatch {
+                    command: command.clone(),
+                }) {
+                    return Ok(event);
+                }
                 return self.with_spool_record(|path, record| {
                     if record.stage != Stage::Stopped {
                         return Err(reconnect());
@@ -317,11 +326,7 @@ impl SessionHost {
                     context: record.context.clone(),
                 };
                 let _agent_lock = state.lock_agents()?;
-                if !state.agent_is_current(&record.agent) {
-                    return Err(reconnect());
-                }
-                record.acknowledge(path, ack)?;
-                record.deliveries.batch()
+                poll_record(record, path, ack, state.agent_is_current(&record.agent))
             })
         };
         match self.request(RequestAction::Poll { ack }) {
@@ -508,6 +513,7 @@ impl StateDir {
             terminal: None,
             last_confirmed_position: 0,
             last_emitted_position: 0,
+            last_offered_position: 0,
             deliveries: Deliveries::default(),
             local_path: None,
             pending: None,
@@ -919,12 +925,19 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
             }
         }
     };
-    record.stage = Stage::Ready;
-    record.starting_worker = None;
-    record.source = Some(live.source.clone());
-    record.terminal = live.terminal.clone();
-    record.control = Some(control);
-    if let Err(error) = record.save(path) {
+    let published = (|| {
+        let _agent_lock = state.lock_agents()?;
+        if !state.agent_is_current(&record.agent) || !live.is_operational() {
+            return Err(reconnect());
+        }
+        record.stage = Stage::Ready;
+        record.starting_worker = None;
+        record.source = Some(live.source.clone());
+        record.terminal = live.terminal.clone();
+        record.control = Some(control);
+        record.save(path)
+    })();
+    if let Err(error) = published {
         if record.owner == Ownership::Managed && !recovering {
             abandon_launch(&live, runtime, &socket_path);
         }
@@ -936,6 +949,7 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
         closing: false,
         adapter_ended: false,
         detach_pending: false,
+        owned_stop: None,
     };
     if recovering {
         active.settle_recovery(record, path)?;
@@ -959,6 +973,7 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
                     record.stage,
                     Stage::Stopped | Stage::Disconnected | Stage::Revoked
                 )
+                && (record.stage != Stage::Stopped || !record.deliveries.should_pause())
             {
                 record.authorization = None;
                 record.control = None;
@@ -1024,6 +1039,7 @@ struct Worker {
     closing: bool,
     adapter_ended: bool,
     detach_pending: bool,
+    owned_stop: Option<std::sync::mpsc::Receiver<Result<()>>>,
 }
 
 impl Worker {
@@ -1060,26 +1076,27 @@ impl Worker {
             return write_frame(&mut stream, &Reply::Denied);
         }
 
-        // Serialize revision validation with local agent updates through the reply.
-        let _agent_lock;
-        if matches!(
+        // Delivery and dispatch serialize with agent updates through the reply.
+        // Recovery instead revalidates around its slow native operation.
+        let guarded = matches!(
             request.action,
             RequestAction::Poll { .. }
-                | RequestAction::Recover
                 | RequestAction::Dispatch {
                     command: SessionCommand::Send { .. }
                         | SessionCommand::Interrupt { .. }
                         | SessionCommand::ApprovalDecision { .. }
                 }
-        ) {
-            _agent_lock = state.lock_agents()?;
-            if !state.agent_is_current(&record.agent) {
-                return write_frame(&mut stream, &Reply::Denied);
-            }
+        );
+        let _agent_lock = guarded.then(|| state.lock_agents()).transpose()?;
+        let current = !guarded || state.agent_is_current(&record.agent);
+        if !current && !matches!(request.action, RequestAction::Poll { .. }) {
+            return write_frame(&mut stream, &Reply::Denied);
         }
         let reply = match request.action {
             RequestAction::Inspect => {
-                if self.adapter_ended || !matches!(record.stage, Stage::Ready | Stage::Stopping) {
+                if !self.live.is_operational()
+                    || !matches!(record.stage, Stage::Ready | Stage::Stopping)
+                {
                     Reply::Inactive {
                         instance: request.instance,
                         binding: request.binding,
@@ -1091,7 +1108,7 @@ impl Worker {
                     }
                 }
             }
-            RequestAction::Recover => match self.recover_adapter(record, path) {
+            RequestAction::Recover => match self.recover_adapter(state, record, path, reattach) {
                 Ok(()) => Reply::Ready {
                     instance: request.instance,
                     binding: request.binding,
@@ -1102,41 +1119,58 @@ impl Worker {
                 Ok(event) => Reply::Event { event },
                 Err(_) => Reply::Denied,
             },
-            RequestAction::Poll { ack } => match record.acknowledge(path, ack) {
-                Ok(()) => Reply::Events {
-                    events: record.deliveries.batch()?,
-                },
+            RequestAction::Poll { ack } => match poll_record(record, path, ack, current) {
+                Ok(events) => Reply::Events { events },
                 Err(_) => Reply::Denied,
             },
         };
         write_frame(&mut stream, &reply)
     }
 
-    fn recover_adapter(&mut self, record: &mut SessionRecord, path: &Path) -> Result<()> {
-        if record.stage == Stage::Stopping && !self.adapter_ended {
-            return Ok(());
-        }
+    fn recover_adapter(
+        &mut self,
+        state: &StateDir,
+        record: &mut SessionRecord,
+        path: &Path,
+        reopen: impl FnOnce(&SessionRecord, Source) -> Result<LiveSession>,
+    ) -> Result<()> {
         let uncertain = record
             .pending
             .as_ref()
             .is_some_and(|pending| pending.stage == CommandStage::OutcomeUnknown);
-        if record.stage == Stage::Ready && !uncertain && !self.adapter_ended {
-            return Ok(());
+        if record.deliveries.should_pause() {
+            return Err(reconnect());
         }
-        if !matches!(record.stage, Stage::Ready | Stage::ReconnectRequired)
-            || record.deliveries.should_pause()
         {
+            let _agent_lock = state.lock_agents()?;
+            if !state.agent_is_current(&record.agent) {
+                return Err(reconnect());
+            }
+            if self.live.is_operational()
+                && (record.stage == Stage::Stopping || (record.stage == Stage::Ready && !uncertain))
+            {
+                return Ok(());
+            }
+        }
+        if !matches!(record.stage, Stage::Ready | Stage::ReconnectRequired) {
             return Err(reconnect());
         }
         let source = record.source.clone().ok_or_else(reconnect)?;
-        let live = reattach(record, source)?;
+        let live = reopen(record, source)?;
+        let _agent_lock = state.lock_agents()?;
+        if !state.agent_is_current(&record.agent) || !live.is_operational() {
+            return Err(reconnect());
+        }
         self.settle_recovery(record, path)?;
+        let mut next = record.clone();
+        next.stage = Stage::Ready;
+        next.reason = None;
+        next.save(path)?;
         self.live = live;
         self.adapter_ended = false;
         self.closing = false;
-        record.stage = Stage::Ready;
-        record.reason = None;
-        record.save(path)
+        *record = next;
+        Ok(())
     }
 
     fn settle_recovery(&mut self, record: &mut SessionRecord, path: &Path) -> Result<()> {
@@ -1317,10 +1351,12 @@ impl Worker {
                 Ok(SessionEvent::Accepted { id })
             }
             SessionCommand::Stop { id } if record.owner == Ownership::Managed => {
-                require_id(&id)?;
                 if self.closing {
                     return Err(reconnect());
                 }
+                let terminal = record.terminal.clone().ok_or_else(reconnect)?;
+                let source = record.source.clone().ok_or_else(reconnect)?;
+                let harness = record.agent.harness;
                 let mut next = record.clone();
                 next.stage = Stage::Stopping;
                 next.reason = None;
@@ -1328,17 +1364,18 @@ impl Worker {
                 next.command_outcomes
                     .insert(id.clone(), RecordedOutcome::Accepted);
                 next.save(path)?;
-                if self.live.commands.try_send(AdapterCommand::Stop).is_err() {
-                    next.stage = Stage::ReconnectRequired;
-                    next.reason = Some("The controller could not send Stop to the adapter.".into());
-                    next.command_outcomes
-                        .insert(id.clone(), RecordedOutcome::OutcomeUnknown);
-                    next.save(path)?;
-                    *record = next;
-                    return Ok(SessionEvent::OutcomeUnknown { id });
-                }
                 *record = next;
                 self.closing = true;
+                // Owned process exit must proceed even when the adapter's data
+                // sender is blocked by delivery backpressure.
+                let (finished, progress) = std::sync::mpsc::channel();
+                self.owned_stop = Some(progress);
+                thread::spawn(move || {
+                    let _ = finished.send(
+                        adapters::for_harness(harness)
+                            .and_then(|adapter| adapter.stop_owned(&source, &terminal)),
+                    );
+                });
                 Ok(SessionEvent::Accepted { id })
             }
             SessionCommand::Disconnect { id } if record.owner == Ownership::External => {
@@ -1400,13 +1437,85 @@ impl Worker {
         Ok(())
     }
 
+    fn observe_owned_stop(&mut self, record: &mut SessionRecord, path: &Path) -> Result<()> {
+        let Some(progress) = &self.owned_stop else {
+            return Ok(());
+        };
+        let result = match progress.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => {
+                Err(Error::local("Could not verify owned process exit."))
+            }
+        };
+        self.owned_stop = None;
+        self.finish_owned_stop(record, path, result)
+    }
+
+    fn finish_owned_stop(
+        &mut self,
+        record: &mut SessionRecord,
+        path: &Path,
+        result: Result<()>,
+    ) -> Result<()> {
+        if record.stage != Stage::Stopping {
+            return Ok(());
+        }
+        let operation = record.stop_command_id.take().ok_or_else(reconnect)?;
+        match result {
+            Ok(()) => {
+                record.stage = Stage::Stopped;
+                record.reason = None;
+                record
+                    .command_outcomes
+                    .insert(operation, RecordedOutcome::Stopped);
+                record.enqueue(path, SessionEvent::Stopped)?;
+                self.detach_pending = true;
+            }
+            Err(error) => {
+                let reason = error.message().to_owned();
+                record.stage = Stage::ReconnectRequired;
+                record.reason = Some(reason.clone());
+                record.command_outcomes.insert(
+                    operation,
+                    RecordedOutcome::StopFailed {
+                        reason: reason.clone(),
+                    },
+                );
+                self.closing = false;
+                if record.deliveries.has_room_before_stop_receipt() {
+                    record.enqueue(path, SessionEvent::StopFailed { reason })?;
+                } else {
+                    // The exact failure remains replayable by operation ID.
+                    record.save(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn drain(&mut self, record: &mut SessionRecord, path: &Path) -> Result<()> {
+        self.observe_owned_stop(record, path)?;
         if self.adapter_ended {
+            if record.stage == Stage::Stopped && !record.deliveries.should_pause() {
+                self.unknown(record, path)?;
+            }
             return Ok(());
         }
         loop {
             if record.deliveries.should_pause() {
-                if !record.deliveries.has_pause_notice() {
+                if !self.live.is_operational() && record.stage == Stage::Ready {
+                    record.stage = Stage::ReconnectRequired;
+                    record.reason = Some("The local adapter channel has closed.".into());
+                    if record.deliveries.has_room_before_stop_receipt() {
+                        record.enqueue(path, SessionEvent::ReconnectRequired)?;
+                    } else {
+                        record.save(path)?;
+                    }
+                }
+                if !record.deliveries.has_pause_notice()
+                    && record.deliveries.has_room_before_stop_receipt()
+                {
                     record.enqueue(path, SessionEvent::DeliveryPaused)?;
                 }
                 return Ok(());
@@ -1508,7 +1617,7 @@ impl Worker {
                 }
                 Ok(AdapterEvent::OutcomeUnknown) => self.unknown(record, path)?,
                 Ok(AdapterEvent::ReconnectRequired { reason }) => {
-                    if record.stage == Stage::Stopping {
+                    if matches!(record.stage, Stage::Stopping | Stage::Stopped) {
                         continue;
                     }
                     if reason.is_some() {
@@ -1524,28 +1633,14 @@ impl Worker {
                     }
                 }
                 Ok(AdapterEvent::StopFailed { reason }) => {
-                    record.stage = Stage::ReconnectRequired;
-                    record.reason = Some(reason.clone());
-                    if let Some(id) = record.stop_command_id.take() {
-                        record
-                            .command_outcomes
-                            .insert(id, RecordedOutcome::OutcomeUnknown);
-                    }
-                    self.closing = false;
-                    record.enqueue(path, SessionEvent::StopFailed { reason })?;
+                    self.finish_owned_stop(record, path, Err(Error::local(reason)))?;
                 }
                 Ok(AdapterEvent::Stopped) => {
-                    self.unknown(record, path)?;
-                    record.stage = Stage::Stopped;
-                    record.reason = None;
-                    if let Some(id) = record.stop_command_id.take() {
-                        record.command_outcomes.insert(id, RecordedOutcome::Stopped);
-                    }
-                    record.enqueue(path, SessionEvent::Stopped)?;
+                    self.finish_owned_stop(record, path, Ok(()))?;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    if matches!(record.stage, Stage::Ready | Stage::Stopping) {
+                    if record.stage == Stage::Ready {
                         self.unknown(record, path)?;
                         record.stage = Stage::ReconnectRequired;
                         record
@@ -1553,6 +1648,8 @@ impl Worker {
                             .get_or_insert_with(|| "The local adapter channel has closed.".into());
                         self.closing = false;
                         record.enqueue(path, SessionEvent::ReconnectRequired)?;
+                    } else if record.stage == Stage::Stopped {
+                        self.unknown(record, path)?;
                     }
                     self.adapter_ended = true;
                     break;
@@ -1560,6 +1657,23 @@ impl Worker {
             }
         }
         Ok(())
+    }
+}
+
+fn poll_record(
+    record: &mut SessionRecord,
+    path: &Path,
+    ack: u64,
+    current: bool,
+) -> Result<Vec<Delivery>> {
+    if !current && ack == 0 {
+        return Err(reconnect());
+    }
+    record.acknowledge(path, ack)?;
+    if current {
+        record.offer_deliveries(path)
+    } else {
+        Ok(Vec::new())
     }
 }
 
@@ -1747,6 +1861,7 @@ mod tests {
             terminal: None,
             last_confirmed_position: 0,
             last_emitted_position: 0,
+            last_offered_position: 0,
             deliveries: Deliveries::default(),
             local_path: None,
             pending: None,
@@ -1843,76 +1958,133 @@ mod tests {
     }
 
     #[test]
-    fn failed_stop_preserves_control_and_allows_a_second_stop() {
+    fn paused_spool_keeps_stop_and_retry_operational() {
         let (_runtime, state, mut record) = starting_session();
         let path = state.record_path(&record.binding.session_id).unwrap();
-        let socket = path.with_file_name("control.sock");
-        let _listener = UnixListener::bind(&socket).unwrap();
-        let control = ControlIdentity {
-            socket: SocketIdentity::read(&socket).unwrap(),
-            process: ProcessIdentity::read(std::process::id()).unwrap(),
-            instance: journal::random_id().unwrap(),
+        let directory = path.parent().unwrap();
+        let screen = directory.join("screen-fixture");
+        let blocked = directory.join("blocked");
+        fs::write(&blocked, "").unwrap();
+        fs::write(
+            &screen,
+            "#!/bin/sh\n[ ! -f \"$SCREENDIR/blocked\" ] || exit 1\nkill -TERM \"${2%%.*}\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&screen, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut app = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        let mut tui = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        let app_process = ProcessIdentity::read(app.id()).unwrap();
+        let terminal_process = ProcessIdentity::read(tui.id()).unwrap();
+        let endpoint = directory.join(format!("{}.fixture", tui.id()));
+        let _listener = UnixListener::bind(&endpoint).unwrap();
+        let metadata = fs::symlink_metadata(&endpoint).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let terminal: super::super::terminal::TerminalTarget = serde_json::from_value(serde_json::json!({
+            "binary": screen, "socket_dir": directory, "name": "fixture", "process": terminal_process,
+            "device": metadata.dev(), "inode": metadata.ino(),
+        })).unwrap();
+        let source = Source {
+            thread_id: "fixture-thread".into(),
+            socket: SocketIdentity::read(&endpoint).unwrap(),
+            process: app_process,
+            profile: None,
         };
-        record.control = Some(control.clone());
+        record.source = Some(source.clone());
+        record.terminal = Some(terminal.clone());
         record.stage = Stage::Ready;
         let (commands, receive_commands) = std::sync::mpsc::sync_channel(1);
-        let (send_events, events) = std::sync::mpsc::sync_channel(1);
+        // Keep a pending adapter event in a full native event channel.
+        let (send_event, events) = std::sync::mpsc::sync_channel(1);
+        send_event
+            .send(AdapterEvent::ReconnectRequired { reason: None })
+            .unwrap();
+        let (_native_link, operational) = std::sync::mpsc::channel();
         let mut worker = Worker {
             live: LiveSession {
-                source: Source {
-                    thread_id: "fixture-thread".into(),
-                    socket: control.socket,
-                    process: control.process,
-                    profile: None,
-                },
-                terminal: None,
+                source,
+                terminal: Some(terminal),
                 interrupt: true,
                 approvals: true,
                 commands,
                 events,
+                operational,
             },
             closing: false,
             adapter_ended: false,
             detach_pending: false,
+            owned_stop: None,
         };
 
-        let stop = || SessionCommand::Stop {
+        while record.deliveries.has_room_before_stop_receipt() {
+            record
+                .enqueue(
+                    &path,
+                    SessionEvent::Busy {
+                        id: journal::random_id().unwrap(),
+                    },
+                )
+                .unwrap();
+        }
+        let backlog = record.offer_deliveries(&path).unwrap();
+        let first = SessionCommand::Stop {
             id: journal::random_id().unwrap(),
         };
-        worker.dispatch(stop(), &mut record, &path).unwrap();
         assert!(matches!(
-            receive_commands.try_recv().unwrap(),
-            AdapterCommand::Stop
+            worker.dispatch(first.clone(), &mut record, &path).unwrap(),
+            SessionEvent::Accepted { .. }
         ));
-        assert_eq!(record.stage, Stage::Stopping);
-
-        send_events
-            .send(AdapterEvent::StopFailed {
-                reason: "fixture Screen exit failure".into(),
-            })
-            .unwrap();
-        worker.drain(&mut record, &path).unwrap();
-        assert!(!worker.closing);
-        let persisted = SessionRecord::load(&path).unwrap();
-        assert_eq!(persisted.stage, Stage::ReconnectRequired);
-        assert_eq!(persisted.authorization, record.authorization);
-        assert_eq!(persisted.control.unwrap().instance, control.instance);
-
-        let retried = stop();
-        worker
-            .dispatch(retried.clone(), &mut record, &path)
-            .unwrap();
+        wait_for_stop_resolution(&mut worker, &mut record, &path);
+        assert_eq!(record.stage, Stage::ReconnectRequired);
+        assert!(terminal_process.is_live());
         assert!(matches!(
-            receive_commands.try_recv().unwrap(),
-            AdapterCommand::Stop
+            worker.dispatch(first, &mut record, &path).unwrap(),
+            SessionEvent::StopFailed { .. }
         ));
-        send_events.send(AdapterEvent::Stopped).unwrap();
-        worker.drain(&mut record, &path).unwrap();
+
+        fs::remove_file(blocked).unwrap();
+        let stop = SessionCommand::Stop {
+            id: journal::random_id().unwrap(),
+        };
+        worker.dispatch(stop.clone(), &mut record, &path).unwrap();
+        wait_for_stop_resolution(&mut worker, &mut record, &path);
         assert_eq!(record.stage, Stage::Stopped);
+        assert!(!terminal_process.is_live());
+        assert!(matches!(
+            receive_commands.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        let spooled = record.offer_deliveries(&path).unwrap();
+        assert_eq!(
+            spooled
+                .iter()
+                .take(backlog.len())
+                .map(|event| event.position)
+                .collect::<Vec<_>>(),
+            backlog
+                .iter()
+                .map(|event| event.position)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !spooled
+                .iter()
+                .any(|delivery| matches!(delivery.event, SessionEvent::StopFailed { .. }))
+        );
+        assert!(
+            spooled
+                .iter()
+                .all(|delivery| !matches!(delivery.event, SessionEvent::DeliveryPaused))
+        );
+        assert!(matches!(
+            spooled.last().unwrap().event,
+            SessionEvent::Stopped
+        ));
+
+        // Simulate worker retirement after the data is drained.
         record.control = None;
         record.authorization = None;
         record.save(&path).unwrap();
-
         let mut host = state.recover_host(&record.binding.session_id).unwrap();
         let events = host.poll_deliveries(Duration::ZERO).unwrap();
         assert!(matches!(
@@ -1920,19 +2092,25 @@ mod tests {
             SessionEvent::Stopped
         ));
         assert!(matches!(
-            host.dispatch(retried).unwrap(),
+            host.dispatch(stop).unwrap(),
             SessionEvent::Stopped
         ));
         host.acknowledge(events.last().unwrap().position).unwrap();
         assert!(host.poll_deliveries(Duration::ZERO).unwrap().is_empty());
-        assert!(
-            SessionRecord::load(&path)
-                .unwrap()
-                .deliveries
-                .batch()
-                .unwrap()
-                .is_empty()
-        );
+        let _ = app.wait();
+        let _ = tui.wait();
+    }
+
+    fn wait_for_stop_resolution(worker: &mut Worker, record: &mut SessionRecord, path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while record.stage == Stage::Stopping {
+            assert!(
+                Instant::now() < deadline,
+                "Stop depended on draining the backlog"
+            );
+            worker.drain(record, path).unwrap();
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
@@ -1943,6 +2121,7 @@ mod tests {
         let _listener = UnixListener::bind(&socket).unwrap();
         let (commands, receive_commands) = std::sync::mpsc::sync_channel(1);
         let (send_events, events) = std::sync::mpsc::sync_channel(1);
+        let (native_link, operational) = std::sync::mpsc::channel();
         let mut worker = Worker {
             live: LiveSession {
                 source: Source {
@@ -1956,10 +2135,12 @@ mod tests {
                 approvals: true,
                 commands,
                 events,
+                operational,
             },
             closing: false,
             adapter_ended: false,
             detach_pending: false,
+            owned_stop: None,
         };
         record.stage = Stage::Ready;
         let turn_id = journal::random_id().unwrap();
@@ -2029,8 +2210,24 @@ mod tests {
             last_approval_position
         );
 
+        drop(native_link);
+        worker.drain(&mut record, &path).unwrap();
+        assert_eq!(record.stage, Stage::ReconnectRequired);
+        assert!(
+            worker
+                .recover_adapter(&state, &mut record, &path, |_, _| {
+                    panic!("paused recovery must not touch the native source")
+                })
+                .is_err()
+        );
+
+        let offered = record.offer_deliveries(&path).unwrap();
+        assert!(matches!(
+            offered.last().unwrap().event,
+            SessionEvent::ReconnectRequired
+        ));
         record
-            .acknowledge(&path, disk.last().unwrap().position)
+            .acknowledge(&path, offered.last().unwrap().position)
             .unwrap();
         worker.drain(&mut record, &path).unwrap();
         let disk = SessionRecord::load(&path)
@@ -2044,5 +2241,91 @@ mod tests {
             if command == &id && text == "attributed i.rich reply awaiting receipt")
         );
         assert!(disk[0].position > last_approval_position);
+    }
+    #[test]
+    fn stale_revision_only_acknowledges_previously_offered_positions() {
+        let (_runtime, state, mut record) = starting_session();
+        let path = state.record_path(&record.binding.session_id).unwrap();
+        record
+            .enqueue(&path, SessionEvent::ReconnectRequired)
+            .unwrap();
+        let issued = poll_record(&mut record, &path, 0, true).unwrap()[0].position;
+        record.enqueue(&path, SessionEvent::DeliveryPaused).unwrap();
+        let unissued = record.last_emitted_position;
+        assert!(poll_record(&mut record, &path, 0, false).is_err());
+        assert!(poll_record(&mut record, &path, unissued, false).is_err());
+        assert!(
+            poll_record(&mut record, &path, issued, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            poll_record(&mut record, &path, issued, false)
+                .unwrap()
+                .is_empty()
+        );
+        let saved = SessionRecord::load(&path).unwrap();
+        assert_eq!(saved.last_confirmed_position, issued);
+        assert_eq!(saved.deliveries.batch().unwrap()[0].position, unissued);
+    }
+
+    #[test]
+    fn recovery_rechecks_the_revision_after_native_reattach() {
+        let (_runtime, state, mut record) = starting_session();
+        let path = state.record_path(&record.binding.session_id).unwrap();
+        let socket = path.with_file_name("fixture.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let source = Source {
+            thread_id: "fixture-thread".into(),
+            socket: SocketIdentity::read(&socket).unwrap(),
+            process: ProcessIdentity::read(std::process::id()).unwrap(),
+            profile: None,
+        };
+        let (prior_link, prior) = test_adapter(source.clone());
+        let (_next_link, next) = test_adapter(source.clone());
+        let mut worker = Worker {
+            live: prior,
+            closing: false,
+            adapter_ended: false,
+            detach_pending: false,
+            owned_stop: None,
+        };
+        drop(prior_link);
+        record.source = Some(source);
+        record.stage = Stage::ReconnectRequired;
+        record.save(&path).unwrap();
+
+        let result = worker.recover_adapter(&state, &mut record, &path, |_, _| {
+            let _lock = journal::try_lock(&state.root.join("agents.lock"))
+                .expect("native reattach must not hold the profile agent lock");
+            let mut edited = state.agent("fixture").unwrap();
+            edited.revision += 1;
+            journal::save(&state.root.join("agents.json"), &vec![edited]).unwrap();
+            Ok(next)
+        });
+        assert!(result.is_err());
+        assert!(!worker.live.is_operational());
+        assert_eq!(
+            SessionRecord::load(&path).unwrap().stage,
+            Stage::ReconnectRequired
+        );
+    }
+
+    fn test_adapter(source: Source) -> (std::sync::mpsc::Sender<()>, LiveSession) {
+        let (commands, _) = std::sync::mpsc::sync_channel(1);
+        let (_, events) = std::sync::mpsc::sync_channel(1);
+        let (native_link, operational) = std::sync::mpsc::channel();
+        (
+            native_link,
+            LiveSession {
+                source,
+                terminal: None,
+                interrupt: true,
+                approvals: true,
+                commands,
+                events,
+                operational,
+            },
+        )
     }
 }

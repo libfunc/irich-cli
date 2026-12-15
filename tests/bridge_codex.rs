@@ -106,6 +106,7 @@ mod codex {
     use tungstenite::Message;
 
     const REQUESTED: &str = "requested-thread";
+    const SIBLING: &str = "sibling-thread";
     const LOCAL: &str = "foreign-turn";
     const REMOTE: &str = "verified-remote-turn";
     const COMMAND: &str = "AAAAAAAAAAAAAAAAAAAAAQ";
@@ -135,7 +136,14 @@ mod codex {
         stop: Arc<AtomicBool>,
         calls: Arc<Mutex<Vec<Value>>>,
         local_deny: Arc<AtomicBool>,
+        recovery_gate: Arc<RecoveryGate>,
         accept: Option<thread::JoinHandle<()>>,
+    }
+
+    #[derive(Default)]
+    struct RecoveryGate {
+        hold: AtomicBool,
+        waiting: AtomicBool,
     }
 
     impl App {
@@ -154,24 +162,35 @@ mod codex {
             let stop = Arc::new(AtomicBool::new(false));
             let calls = Arc::new(Mutex::new(Vec::new()));
             let local_deny = Arc::new(AtomicBool::new(false));
+            let recovery_gate = Arc::new(RecoveryGate::default());
             let accept = {
-                let (stop, calls, home, local_deny) = (
+                let (stop, calls, home, local_deny, recovery_gate) = (
                     stop.clone(),
                     calls.clone(),
                     home.clone(),
                     local_deny.clone(),
+                    recovery_gate.clone(),
                 );
                 thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
                         if let Ok((stream, _)) = listener.accept() {
-                            let (calls, home, stop, local_deny) = (
+                            let (calls, home, stop, local_deny, recovery_gate) = (
                                 calls.clone(),
                                 home.clone(),
                                 stop.clone(),
                                 local_deny.clone(),
+                                recovery_gate.clone(),
                             );
                             thread::spawn(move || {
-                                serve(stream, &home, &calls, &stop, &local_deny, mode)
+                                serve(
+                                    stream,
+                                    &home,
+                                    &calls,
+                                    &stop,
+                                    &local_deny,
+                                    &recovery_gate,
+                                    mode,
+                                )
                             });
                         } else {
                             thread::sleep(Duration::from_millis(10));
@@ -186,6 +205,7 @@ mod codex {
                 stop,
                 calls,
                 local_deny,
+                recovery_gate,
                 accept: Some(accept),
             }
         }
@@ -209,6 +229,7 @@ mod codex {
         calls: &Mutex<Vec<Value>>,
         stop: &AtomicBool,
         local_deny: &AtomicBool,
+        recovery_gate: &RecoveryGate,
         mode: ReplyMode,
     ) {
         stream.set_nonblocking(false).unwrap();
@@ -251,10 +272,25 @@ mod codex {
             }
             let method = request["method"].as_str().unwrap();
             let to_send = match method {
-                "initialize" => json!({"userAgent":"codex_cli_rs/0.177.4 (Test)","codexHome":home}),
+                "initialize" => {
+                    if recovery_gate.hold.load(Ordering::Acquire) {
+                        recovery_gate.waiting.store(true, Ordering::Release);
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        while recovery_gate.hold.load(Ordering::Acquire)
+                            && !stop.load(Ordering::Relaxed)
+                            && Instant::now() < deadline
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        recovery_gate.waiting.store(false, Ordering::Release);
+                    }
+                    json!({"userAgent":"codex_cli_rs/0.177.4 (Test)","codexHome":home})
+                }
                 "initialized" => continue,
                 "account/read" => json!({"requiresOpenaiAuth":true,"account":{"type":"apiKey"}}),
-                "thread/loaded/list" => json!({"data":["discard",REQUESTED],"nextCursor":null}),
+                "thread/loaded/list" => {
+                    json!({"data":["discard",REQUESTED,SIBLING],"nextCursor":null})
+                }
                 "thread/read" => {
                     assert_eq!(request["params"]["includeTurns"], false);
                     json!({"thread":{"id":request["params"]["threadId"],"ephemeral":false,"status":{"type":"idle"}}})
@@ -868,12 +904,39 @@ mod codex {
         let current = success(bridge(config.path()).arg("status").output().unwrap());
         assert_eq!(current["sessions"][0]["state"], "reconnect_required");
         assert_eq!(current["sessions"][0]["outcome_unknown"], true);
-        let repaired = success(
+        let sibling = success(share(config.path(), &external.socket, SIBLING));
+        let sibling = success(
             bridge(config.path())
-                .args(["recover", id])
+                .args(["connect", sibling["id"].as_str().unwrap()])
                 .output()
                 .unwrap(),
         );
+        let sibling_id = sibling["session_id"].as_str().unwrap();
+        let _sibling_cleanup = ExternalConnection {
+            config: config.path(),
+            id: sibling_id,
+        };
+        let sibling = record(&record_path(config.path(), sibling_id));
+
+        external.recovery_gate.hold.store(true, Ordering::Release);
+        let repairing = bridge(config.path())
+            .args(["recover", id])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !external.recovery_gate.waiting.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "recovery did not connect to the native source"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let sibling_reply = request(&sibling, json!({"type":"poll","ack":0}));
+        assert_eq!(sibling_reply["type"], "events");
+        assert!(external.recovery_gate.waiting.load(Ordering::Acquire));
+        external.recovery_gate.hold.store(false, Ordering::Release);
+        let repaired = success(repairing.wait_with_output().unwrap());
         assert_eq!(repaired["state"], "ready");
         let repaired_record = record(&path);
         assert_eq!(

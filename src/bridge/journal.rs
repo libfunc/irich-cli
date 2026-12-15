@@ -89,6 +89,9 @@ pub enum RecordedOutcome {
     Revoked,
     ContinueInTerminal,
     Stopped,
+    StopFailed {
+        reason: String,
+    },
     ApprovalResolved {
         turn_id: String,
         request_id: String,
@@ -130,6 +133,8 @@ pub struct SessionRecord {
     pub last_confirmed_position: u64,
     #[serde(default)]
     pub last_emitted_position: u64,
+    #[serde(default)]
+    pub last_offered_position: u64,
     #[serde(default)]
     pub deliveries: Deliveries,
     #[serde(skip)]

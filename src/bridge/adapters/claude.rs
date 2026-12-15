@@ -261,11 +261,13 @@ impl OwnedTerminal {
 fn run(endpoint: Endpoint, mut owned: Option<OwnedTerminal>) -> LiveSession {
     let (commands, incoming) = mpsc::sync_channel(8);
     let (outgoing, events) = mpsc::sync_channel(16);
+    let (native_link, operational) = mpsc::channel();
     let source = endpoint.source.clone();
     let terminal = owned.as_ref().map(|owner| owner.terminal.clone());
     thread::spawn(move || {
         let mut active = None::<(String, Option<String>)>;
         let mut channel_lost = false;
+        let mut native_link = Some(native_link);
         loop {
             match incoming.recv_timeout(Duration::from_millis(50)) {
                 Ok(AdapterCommand::Disconnect) => {
@@ -299,6 +301,7 @@ fn run(endpoint: Endpoint, mut owned: Option<OwnedTerminal>) -> LiveSession {
                             let _ = outgoing.send(AdapterEvent::Busy);
                         }
                         _ => {
+                            native_link.take();
                             let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
                             channel_lost = true;
                         }
@@ -350,6 +353,7 @@ fn run(endpoint: Endpoint, mut owned: Option<OwnedTerminal>) -> LiveSession {
                         active = None;
                     }
                     _ => {
+                        native_link.take();
                         let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
                         channel_lost = true;
                     }
@@ -358,6 +362,7 @@ fn run(endpoint: Endpoint, mut owned: Option<OwnedTerminal>) -> LiveSession {
                 channel_lost = true;
             }
             if channel_lost {
+                native_link.take();
                 let _ = outgoing.send(AdapterEvent::ReconnectRequired {
                     reason: Some("The verified Claude Code channel disconnected.".into()),
                 });
@@ -392,6 +397,7 @@ fn run(endpoint: Endpoint, mut owned: Option<OwnedTerminal>) -> LiveSession {
         approvals: false,
         commands,
         events,
+        operational,
     }
 }
 

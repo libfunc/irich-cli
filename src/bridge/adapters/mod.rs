@@ -69,6 +69,13 @@ pub struct LiveSession {
     pub approvals: bool,
     pub commands: mpsc::SyncSender<AdapterCommand>,
     pub events: mpsc::Receiver<AdapterEvent>,
+    pub operational: mpsc::Receiver<()>,
+}
+
+impl LiveSession {
+    pub fn is_operational(&self) -> bool {
+        matches!(self.operational.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
 }
 
 pub enum AdapterCommand {
@@ -137,6 +144,9 @@ pub trait Adapter {
         terminal: Option<TerminalTarget>,
         managed: bool,
     ) -> Result<LiveSession>;
+    fn stop_owned(&self, _source: &Source, terminal: &TerminalTarget) -> Result<()> {
+        terminal.stop_recovered()
+    }
 }
 
 pub fn for_harness(harness: Harness) -> Result<&'static dyn Adapter> {
