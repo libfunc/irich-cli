@@ -696,6 +696,15 @@ mod relay_tests {
             .unwrap();
     }
 
+    fn read_session_frame(socket: &mut WebSocket<TcpStream>) -> Value {
+        loop {
+            let frame = read(socket);
+            if frame["type"] != "agent_catalog" {
+                return frame;
+            }
+        }
+    }
+
     #[test]
     fn only_allowlisted_native_preview_is_projected() {
         let root = tempfile::tempdir().unwrap();
@@ -735,11 +744,13 @@ mod relay_tests {
     }
 
     #[test]
-    fn reconnect_keeps_a_slow_native_start_and_reports_its_later_readiness() {
+    fn reconnect_keeps_a_slow_native_start_and_relays_verified_progress() {
         use crate::bridge::{
-            adapters::Source,
+            adapters::{Source, TurnStatus},
             config::{AgentConfig, Harness, ProfileMode},
-            journal::{Binding, ControlIdentity, Ownership, Stage, VERSION},
+            journal::{
+                Binding, ControlIdentity, Ownership, PendingCommand, Stage, TurnPreview, VERSION,
+            },
             terminal::{ProcessIdentity, SocketIdentity},
         };
         use std::os::unix::net::UnixListener;
@@ -851,6 +862,17 @@ mod relay_tests {
                 request_id: None,
             },
         );
+        let turn = journal::random_id().unwrap();
+        saved.commands.insert(
+            command_key(&starting.address.session_id, &turn),
+            CommandAddress {
+                address: starting.address.clone(),
+                kind: "turn".to_owned(),
+                source_id: starting.source_id.clone(),
+                turn_id: Some(turn.clone()),
+                request_id: None,
+            },
+        );
         saved.save().unwrap();
 
         let runtime = crate::bridge::adapters::runtime_dir().unwrap();
@@ -885,6 +907,8 @@ mod relay_tests {
                 }
                 let id = reconcile["id"].as_str().unwrap();
                 write(&mut ws, id, "bridge_ready", json!({}));
+                // The fixture keeps a live process identity, but serves delivery from disk.
+                std::fs::remove_file(&locator).unwrap();
                 record.stage = Stage::Ready;
                 record.starting_worker = None;
                 record.source = Some(Source {
@@ -918,6 +942,64 @@ mod relay_tests {
                     );
                     break;
                 }
+                record.pending = Some(PendingCommand {
+                    id: turn.clone(),
+                    turn_id: turn.clone(),
+                    stage: CommandStage::Accepted,
+                    harness_turn_id: Some("fixture-native-turn".into()),
+                });
+                record.preview = Some(TurnPreview {
+                    turn_id: turn.clone(),
+                    index: 3,
+                    text: "verified partial".into(),
+                    local_command: Some(LocalCommandStatus::Working),
+                });
+                record.save(&record_path).unwrap();
+                let mut working = starting.clone();
+                working.turn_id = Some(turn.clone());
+                working.status = "working".into();
+                write(
+                    &mut ws,
+                    id,
+                    "bridge_bindings",
+                    json!({"bindings":[working]}),
+                );
+                let fragment = read_session_frame(&mut ws);
+                assert_eq!(fragment["type"], "turn_fragment");
+                assert_eq!(fragment["turn_id"], turn);
+                assert_eq!(
+                    fragment["payload"],
+                    json!({"index":"3","text":"verified partial","replace":true,
+                    "steps":[{"label":"Local command","status":"working"}]})
+                );
+                assert!(!fragment.to_string().contains("fixture-native"));
+                record.preview = None;
+                record
+                    .enqueue(
+                        &record_path,
+                        SessionEvent::Completed {
+                            id: turn.clone(),
+                            turn_id: turn.clone(),
+                            harness_turn_id: "fixture-native-turn".into(),
+                            text: "verified final".into(),
+                            status: TurnStatus::Completed,
+                            local_command: Some(LocalCommandStatus::Complete),
+                        },
+                    )
+                    .unwrap();
+                let result = read_session_frame(&mut ws);
+                assert_eq!(result["type"], "turn_result");
+                assert_eq!(result["payload"]["text"], "verified final");
+                assert_eq!(
+                    result["payload"]["steps"],
+                    json!([{"label":"Local command","status":"complete"}])
+                );
+                write(
+                    &mut ws,
+                    id,
+                    "event_receipt",
+                    json!({"id":result["id"],"replay":false}),
+                );
                 write(
                     &mut ws,
                     id,

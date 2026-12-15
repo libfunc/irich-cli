@@ -99,6 +99,7 @@
           ]
         },
         "profile_revision": "1",
+        "model": "gpt-5.4",
         "device_id": "AQEBAQEBAQEBAQEBAQEBAQ",
         "revision": "1",
         "permissions": [],
@@ -149,7 +150,8 @@
               "workspace"
             ]
           },
-          "profile_revision": "1"
+          "profile_revision": "1",
+          "model": "gpt-5.4"
         }
       ]
     }
@@ -198,7 +200,12 @@
         "device_id": "AQEBAQEBAQEBAQEBAQEBAQ",
         "label": "Open research",
         "profile": "workspace",
-        "expires_at": "2026-12-15T14:10:00Z"
+        "expires_at": "2026-12-15T14:10:00Z",
+        "access": {
+          "sandbox": "workspace_write",
+          "approvals": "never",
+          "model": "gpt-5.4"
+        }
       }
     ],
     "next_cursor": null
@@ -275,7 +282,12 @@
       "source_id": "Dg4ODg4ODg4ODg4ODg4ODg",
       "label": "Open research",
       "profile": "workspace",
-      "expires_at": "2026-12-15T14:10:00Z"
+      "expires_at": "2026-12-15T14:10:00Z",
+      "access": {
+        "sandbox": "workspace_write",
+        "approvals": "never",
+        "model": "gpt-5.4"
+      }
     }
   },
   "start_session": {
@@ -851,7 +863,14 @@
     "type": "turn_fragment",
     "payload": {
       "index": "0",
-      "text": "Summary"
+      "text": "Summary",
+      "replace": true,
+      "steps": [
+        {
+          "label": "Local command",
+          "status": "working"
+        }
+      ]
     }
   },
   "tab_bind": {

@@ -320,11 +320,27 @@
         "capabilities": {
           "$ref": "#/$defs/AgentCapabilities"
         },
+        "custom_access": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "harness": {
           "type": "string"
         },
         "id": {
           "$ref": "#/$defs/AgentId"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "name": {
           "type": "string"
@@ -465,6 +481,16 @@
         "capabilities": {
           "$ref": "#/$defs/AgentCapabilities"
         },
+        "custom_access": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "device_id": {
           "$ref": "#/$defs/DeviceId"
         },
@@ -473,6 +499,12 @@
         },
         "id": {
           "$ref": "#/$defs/AgentId"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "name": {
           "type": "string"
@@ -1457,6 +1489,16 @@
     "ConversationOffer": {
       "type": "object",
       "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "agent_id": {
           "$ref": "#/$defs/AgentId"
         },
@@ -2678,6 +2720,50 @@
       },
       "additionalProperties": false
     },
+    "LocalAccess": {
+      "description": "Display-only capabilities verified by the selected local harness.",
+      "type": "object",
+      "properties": {
+        "approvals": {
+          "$ref": "#/$defs/LocalApprovals"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox": {
+          "$ref": "#/$defs/LocalSandbox"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "sandbox",
+        "approvals"
+      ]
+    },
+    "LocalApprovals": {
+      "type": "string",
+      "enum": [
+        "never",
+        "on_request",
+        "on_failure",
+        "untrusted",
+        "local_terminal",
+        "locally_configured"
+      ]
+    },
+    "LocalSandbox": {
+      "type": "string",
+      "enum": [
+        "read_only",
+        "workspace_write",
+        "full_access",
+        "external",
+        "locally_configured"
+      ]
+    },
     "LocalSourceId": {
       "type": "string",
       "pattern": "^[a-zA-Z0-9_-]{21}[AQgw]$"
@@ -2692,6 +2778,16 @@
     "OfferView": {
       "type": "object",
       "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "agent_id": {
           "$ref": "#/$defs/AgentId"
         },
@@ -3957,6 +4053,21 @@
       "properties": {
         "index": {
           "$ref": "#/$defs/Counter"
+        },
+        "replace": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "steps": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ChatStep"
+          }
         },
         "text": {
           "type": "string"
