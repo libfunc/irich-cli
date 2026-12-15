@@ -311,6 +311,7 @@ fn offer_summary(offer: &Offer) -> Value {
         "id": offer.id,
         "code": offer.code(),
         "access": offer.source.source.profile.as_ref().map(adapters::EffectiveProfile::local_access),
+        "mcp": offer.mcp_access(),
         "agent_id": offer.agent_id,
         "profile_revision": offer.profile_revision.to_string(),
         "expires_at": offer.expires_at,

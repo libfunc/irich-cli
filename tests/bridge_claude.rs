@@ -83,3 +83,28 @@ fn channels_require_exact_native_registration_and_explicit_reply() {
         Value::from(SESSION)
     );
 }
+
+#[test]
+fn claude_offer_describes_configured_mcp_without_claiming_live_tools() {
+    let harness = Harness::new();
+    harness.allow_channel();
+    let unknown = support::success(harness.share(SESSION));
+    assert_eq!(unknown["mcp"], json!({"scope":"unknown"}));
+    let config = harness.home.join(".claude.json");
+    std::fs::write(
+        config,
+        json!({"mcpServers":{"secret-server-sentinel":{
+            "type":"stdio","command":"/private/credential/path","args":["secret-argument-sentinel"]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let configured = support::success(harness.share(SESSION));
+    assert_eq!(
+        configured["mcp"],
+        json!({"scope":"configuration","servers_configured":true})
+    );
+    assert!(!configured.to_string().contains("sentinel"));
+    assert!(!configured.to_string().contains("/private"));
+    assert_eq!(harness.launch_count(), 1);
+}

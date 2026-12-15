@@ -63,6 +63,7 @@ impl Adapter for Codex {
         let mut capabilities = Capabilities {
             version: Some(version(&cfg.binary)?),
             terminal,
+            custom_mcp: (cfg.mode == ProfileMode::Custom).then_some(super::McpAccess::Unknown),
             ..Capabilities::default()
         };
         if !terminal {
@@ -101,6 +102,7 @@ impl Adapter for Codex {
                 json!({"cwd":cfg.workspace,"includeLayers":false}),
             ) {
                 let config = &config["config"];
+                capabilities.custom_mcp = Some(configured_mcp(config));
                 capabilities.custom_access = Some(super::LocalAccess::describe(
                     config["sandbox_mode"].as_str().unwrap_or_default(),
                     config["approval_policy"].as_str().unwrap_or_default(),
@@ -347,7 +349,7 @@ impl Adapter for Codex {
         if source
             .profile
             .as_ref()
-            .is_some_and(|offered| offered != &profile)
+            .is_some_and(|offered| !offered.matches_offer(&profile))
         {
             return Err(profile_error(
                 "The local conversation settings changed. Share it again.",
@@ -441,7 +443,69 @@ fn attached_profile(rpc: &mut Rpc, cfg: &AgentConfig, thread: &str) -> Result<Ef
         return Err(wrong_thread());
     }
     rpc.require_loaded(thread, true)?;
-    Policy::new(cfg, &[])?.effective_profile(cfg, &response, true)
+    let mut profile = Policy::new(cfg, &[])?.effective_profile(cfg, &response, true)?;
+    profile.mcp = Some(
+        rpc.request(
+            "mcpServerStatus/list",
+            json!({"threadId":thread,"limit":100}),
+        )
+        .map_or(super::McpAccess::Unknown, |page| conversation_mcp(&page)),
+    );
+    Ok(profile)
+}
+
+fn configured_mcp(config: &Value) -> super::McpAccess {
+    use super::McpAccess;
+    let Some(servers) = config["mcp_servers"].as_object() else {
+        return McpAccess::Unknown;
+    };
+    if servers.values().any(|server| {
+        server.is_object()
+            && server
+                .get("enabled")
+                .is_none_or(|enabled| enabled.as_bool() == Some(true))
+    }) {
+        return McpAccess::Configuration {
+            servers_configured: true,
+        };
+    }
+    // Plugins can supply MCP servers outside the explicit map.
+    if servers
+        .values()
+        .all(|server| server["enabled"].as_bool() == Some(false))
+        && config["plugins"].as_object().is_some_and(|plugins| {
+            plugins
+                .values()
+                .all(|plugin| plugin["enabled"].as_bool() == Some(false))
+        })
+    {
+        return McpAccess::Configuration {
+            servers_configured: false,
+        };
+    }
+    McpAccess::Unknown
+}
+
+fn conversation_mcp(page: &Value) -> super::McpAccess {
+    use super::McpAccess;
+    let Some(servers) = page["data"].as_array() else {
+        return McpAccess::Unknown;
+    };
+    if servers.iter().any(|server| {
+        server["tools"]
+            .as_object()
+            .is_some_and(|tools| !tools.is_empty())
+    }) {
+        return McpAccess::Conversation {
+            tools_available: true,
+        };
+    }
+    if page["nextCursor"].is_null() && servers.iter().all(|server| server["tools"].is_object()) {
+        return McpAccess::Conversation {
+            tools_available: false,
+        };
+    }
+    McpAccess::Unknown
 }
 
 fn managed_tools(mode: ProfileMode) -> Vec<Value> {
@@ -916,6 +980,7 @@ impl Policy {
             sandbox: sandbox.into(),
             approval_policy: approval.into(),
             model: model.into(),
+            mcp: None,
         })
     }
 }
@@ -2005,6 +2070,48 @@ fn forward(thread: &str, turn: &mut Turn, message: Value, outgoing: &SyncSender<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn custom_mcp_metadata_reports_only_evidence_in_the_verified_scope() {
+        use super::{configured_mcp, conversation_mcp};
+        use crate::bridge::adapters::{McpAccess, display_model};
+        use serde_json::json;
+
+        assert_eq!(
+            configured_mcp(&json!({"mcp_servers":{},"plugins":{}})),
+            McpAccess::Configuration {
+                servers_configured: false
+            }
+        );
+        assert_eq!(
+            configured_mcp(
+                &json!({"mcp_servers":{"fixture":{"command":"private-command"}},"plugins":{}})
+            ),
+            McpAccess::Configuration {
+                servers_configured: true
+            }
+        );
+        assert_eq!(
+            configured_mcp(&json!({"mcp_servers":{},"plugins":{"fixture":{"enabled":true}}})),
+            McpAccess::Unknown
+        );
+        assert_eq!(
+            conversation_mcp(&json!({"data":[{"tools":{}}],"nextCursor":"opaque"})),
+            McpAccess::Unknown
+        );
+        assert_eq!(
+            display_model("fixture/provider-model").as_deref(),
+            Some("fixture/provider-model")
+        );
+        for path in [
+            "/usr/bin/model",
+            "../model",
+            "provider/../model",
+            "file:/private",
+        ] {
+            assert_eq!(display_model(path), None);
+        }
+    }
+
     #[test]
     fn restricted_rollout_requires_the_exact_native_tool_registration() {
         let home = tempfile::tempdir().unwrap();

@@ -557,7 +557,7 @@ impl Admission {
     }
 }
 
-fn safe_file(path: &Path) -> Result<File> {
+pub(super) fn safe_file(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

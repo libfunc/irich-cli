@@ -120,6 +120,8 @@ mod codex {
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum ReplyMode {
         Normal,
+        McpPresent,
+        McpUnknown,
         LostStart,
         AutoStart,
         ReceiptLimit,
@@ -374,8 +376,19 @@ mod codex {
                     json!({"config":{"approval_policy":"never","sandbox_mode":"read-only",
                         "web_search":"disabled","agents":{"enabled":false},"features":disabled}})
                 }
-                "mcpServerStatus/list" if mode == ReplyMode::OverriddenPolicy => {
-                    json!({"data":[],"nextCursor":null})
+                "mcpServerStatus/list" => {
+                    let target = &request["params"]["threadId"];
+                    assert!(
+                        target == REQUESTED || (mode == ReplyMode::LostStart && target == SIBLING)
+                    );
+                    match mode {
+                        ReplyMode::McpPresent => json!({"data":[{"name":"private-server-sentinel",
+                            "tools":{"private-tool-sentinel":{"description":"sensitive fixture text"}}}],"nextCursor":null}),
+                        ReplyMode::McpUnknown => {
+                            json!({"data":[{"name":"private-server-sentinel"}],"nextCursor":null})
+                        }
+                        _ => json!({"data":[],"nextCursor":null}),
+                    }
                 }
                 "thread/resume" => {
                     assert_eq!(request["params"]["excludeTurns"], true);
@@ -388,7 +401,7 @@ mod codex {
                         continue;
                     }
                     json!({
-                        "thread":{"id":request["params"]["threadId"]},"model":"fixture-model",
+                        "thread":{"id":request["params"]["threadId"]},"model":if mode == ReplyMode::McpPresent {"fixture/provider-model"} else {"fixture-model"},
                         "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
                     })
                 }
@@ -636,6 +649,38 @@ mod codex {
             .arg(path)
             .output()
             .unwrap()
+    }
+
+    #[test]
+    fn codex_offers_report_only_verified_mcp_scope_and_safe_model_labels() {
+        for (mode, expected) in [
+            (
+                ReplyMode::McpPresent,
+                json!({"scope":"conversation","tools_available":true}),
+            ),
+            (
+                ReplyMode::Normal,
+                json!({"scope":"conversation","tools_available":false}),
+            ),
+            (ReplyMode::McpUnknown, json!({"scope":"unknown"})),
+        ] {
+            let config = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let app = App::spawn(mode);
+            add(config.path(), workspace.path(), &app.home);
+            let offer = success(share(config.path(), &app.socket, REQUESTED));
+            assert_eq!(offer["mcp"], expected);
+            assert_eq!(
+                offer["access"]["model"],
+                if mode == ReplyMode::McpPresent {
+                    "fixture/provider-model"
+                } else {
+                    "fixture-model"
+                }
+            );
+            assert!(!offer.to_string().contains("sentinel"));
+            assert!(!offer.to_string().contains("sensitive fixture text"));
+        }
     }
 
     #[test]

@@ -621,6 +621,9 @@ fn publish_catalog(
         if let Some(profile) = &offer.source.source.profile {
             payload["access"] = json!(profile.local_access());
         }
+        if let Some(mcp) = offer.mcp_access() {
+            payload["mcp"] = json!(mcp);
+        }
         let mut frame = Frame::new("conversation_offer", payload)?;
         frame.id.clone_from(&offer.id);
         socket.send(&frame)?;
@@ -652,6 +655,9 @@ fn queue_catalog(
                 }
                 if let Some(access) = &cap.custom_access {
                     announcement["custom_access"] = json!(access);
+                }
+                if agent.mode == ProfileMode::Custom {
+                    announcement["custom_mcp"] = json!(cap.custom_mcp.unwrap_or(adapters::McpAccess::Unknown));
                 }
                 (journal.acknowledged_catalog.get(&agent.id) != Some(&announcement)).then_some(announcement)
             }).collect();

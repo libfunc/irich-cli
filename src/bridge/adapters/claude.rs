@@ -1,6 +1,7 @@
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read, Write},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
         process::CommandExt,
@@ -12,11 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{
     Adapter, AdapterCommand, AdapterEvent, AgentConfig, AttachSpec, Capabilities, EffectiveProfile,
-    LaunchSpec, LiveSession, Source, TerminalTarget, TurnStatus,
+    LaunchSpec, LiveSession, McpAccess, Source, TerminalTarget, TurnStatus,
 };
 use crate::{
     api::{Error, Result},
@@ -37,6 +39,7 @@ impl Adapter for Claude {
         let mut result = Capabilities {
             version: Some(version.clone()),
             terminal: TerminalTarget::available(),
+            custom_mcp: (cfg.mode == ProfileMode::Custom).then_some(McpAccess::Unknown),
             ..Capabilities::default()
         };
         if version != channel::HARNESS_VERSION {
@@ -47,7 +50,9 @@ impl Adapter for Claude {
         }
         result.protocol = Some("claude-channel-stdio".into());
         if cfg.mode == ProfileMode::Custom {
-            result.custom_access = Some(effective_profile(cfg, false).local_access());
+            let profile = effective_profile(cfg, false);
+            result.custom_access = Some(profile.local_access());
+            result.custom_mcp = profile.mcp;
         }
         if let Ok(home) = home(cfg) {
             result.login = Some(logged_in(cfg, home));
@@ -158,6 +163,18 @@ impl Adapter for Claude {
     }
 
     fn connect(&self, spec: AttachSpec) -> Result<LiveSession> {
+        if spec
+            .source
+            .profile
+            .as_ref()
+            .is_some_and(|offered| !offered.matches_offer(&effective_profile(&spec.agent, true)))
+        {
+            return Err(Error::new(
+                6,
+                "profile_changed",
+                "The local conversation settings changed. Share it again.",
+            ));
+        }
         self.recover(spec, None, false)
     }
 
@@ -661,8 +678,59 @@ fn effective_profile(cfg: &AgentConfig, inherited: bool) -> EffectiveProfile {
         }
         .into(),
         approval_policy: "local_terminal".into(),
-        model: "locally_configured".into(),
+        model: if inherited { None } else { cfg.model.clone() }
+            .unwrap_or_else(|| "locally_configured".into()),
+        mcp: (cfg.mode == ProfileMode::Custom).then(|| configured_mcp(cfg)),
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpSettings {
+    #[serde(default)]
+    mcp_servers: HashMap<String, McpServer>,
+}
+
+// Capture only the existence of a definition. serde discards its contents.
+#[derive(Deserialize)]
+struct McpServer {}
+
+#[derive(Deserialize)]
+struct ClaudeSettings {
+    #[serde(flatten)]
+    user: McpSettings,
+    #[serde(default)]
+    projects: HashMap<String, McpSettings>,
+}
+
+fn configured_mcp(cfg: &AgentConfig) -> McpAccess {
+    let Ok(home) = home(cfg) else {
+        return McpAccess::Unknown;
+    };
+    let user = read_settings::<ClaudeSettings>(&home.join(".claude.json"));
+    let workspace = cfg.workspace.to_str();
+    let declared = user.is_some_and(|user| {
+        !user.user.mcp_servers.is_empty()
+            || workspace
+                .and_then(|key| user.projects.get(key))
+                .is_some_and(|project| !project.mcp_servers.is_empty())
+    }) || read_settings::<McpSettings>(&cfg.workspace.join(".mcp.json"))
+        .is_some_and(|project| !project.mcp_servers.is_empty());
+    if declared {
+        McpAccess::Configuration {
+            servers_configured: true,
+        }
+    } else {
+        // The channel cannot inspect the live MCP inventory or resolve policy/plugin overlays.
+        McpAccess::Unknown
+    }
+}
+
+fn read_settings<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+    let file = channel::safe_file(path).ok()?;
+    (file.metadata().ok()?.len() <= MAX_SETTINGS_BYTES).then_some(())?;
+    serde_json::from_reader(file.take(MAX_SETTINGS_BYTES + 1)).ok()
 }
 
 fn home(cfg: &AgentConfig) -> Result<&Path> {

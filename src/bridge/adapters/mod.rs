@@ -30,6 +30,7 @@ pub struct Capabilities {
     pub profiles: Vec<ProfileMode>,
     pub issues: Vec<String>,
     pub custom_access: Option<LocalAccess>,
+    pub custom_mcp: Option<McpAccess>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -39,6 +40,17 @@ pub struct EffectiveProfile {
     pub sandbox: String,
     pub approval_policy: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpAccess>,
+}
+
+/// Declared configuration and a verified live inventory are different scopes.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum McpAccess {
+    Conversation { tools_available: bool },
+    Configuration { servers_configured: bool },
+    Unknown,
 }
 
 /// Coarse descriptions only. Native configuration fields and paths stay local.
@@ -79,15 +91,35 @@ impl EffectiveProfile {
     pub fn local_access(&self) -> LocalAccess {
         LocalAccess::describe(&self.sandbox, &self.approval_policy, Some(&self.model))
     }
+
+    pub fn matches_offer(&self, live: &Self) -> bool {
+        self.mode == live.mode
+            && self.inherited == live.inherited
+            && self.sandbox == live.sandbox
+            && self.approval_policy == live.approval_policy
+            && self.model == live.model
+            && self.mcp.is_none_or(|offered| Some(offered) == live.mcp)
+    }
 }
 
 pub(super) fn display_model(model: &str) -> Option<String> {
-    (!model.is_empty()
-        && model.len() <= 128
-        && model
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':')))
-    .then(|| model.to_owned())
+    fn component(value: &str, allow_colon: bool) -> bool {
+        value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'-' | b'_' | b'.')
+                    || allow_colon && byte == b':'
+            })
+    }
+    let valid = if let Some((provider, name)) = model.split_once('/') {
+        component(provider, false) && component(name, true)
+    } else {
+        component(model, true)
+    };
+    (valid && model.len() <= 128).then(|| model.to_owned())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

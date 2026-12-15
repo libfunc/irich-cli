@@ -11,9 +11,9 @@ use std::{
 use crate::api::{Error, Result};
 
 use super::{
-    adapters::{AttachSpec, LocalCommandStatus, Source},
+    adapters::{AttachSpec, LocalCommandStatus, McpAccess, Source},
     approvals::ApprovalOutcome,
-    config::AgentConfig,
+    config::{AgentConfig, ProfileMode},
     delivery::Deliveries,
     terminal::{ProcessIdentity, SocketIdentity, TerminalTarget, owner_uid},
 };
@@ -216,6 +216,17 @@ pub struct Offer {
 impl Offer {
     pub fn code(&self) -> &str {
         self.id.get(..8).unwrap_or(&self.id)
+    }
+
+    pub fn mcp_access(&self) -> Option<McpAccess> {
+        (self.source.agent.mode == ProfileMode::Custom).then(|| {
+            self.source
+                .source
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.mcp)
+                .unwrap_or(McpAccess::Unknown)
+        })
     }
 }
 
