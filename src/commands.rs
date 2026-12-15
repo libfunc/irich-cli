@@ -40,6 +40,9 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage local agents and attach to interactive sessions.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Bridge(crate::bridge::BridgeCommand),
     /// Authorize the profile in your browser using OAuth with PKCE.
     Login {
         /// Print the authorization URL for opening manually.
@@ -444,6 +447,8 @@ impl Cli {
     pub fn execute(&self) -> Result<()> {
         let profile = Profile::load(&self.profile, self.origin.as_deref())?;
         let value = match &self.command {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Command::Bridge(command) => return command.execute(&profile, self.ca_cert.as_deref(), self.json),
             Command::Profile { command } => {
                 if matches!(command, ProfileCommand::Set) {
                     if self.origin.is_none() {
@@ -937,7 +942,7 @@ fn notice_rows(value: &Value, count: usize) {
     }
 }
 
-fn print_result(value: &Value, machine: bool) -> Result<()> {
+pub(crate) fn print_result(value: &Value, machine: bool) -> Result<()> {
     let mut out = io::stdout().lock();
     let write_error = |_| Error::local("Could not write command output.");
     if machine {

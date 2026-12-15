@@ -86,6 +86,11 @@ impl Profile {
         json!({ "profile": self.name, "origin": self.issuer() })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn bridge_location(&self) -> (&Path, &str, String) {
+        (&self.dir, &self.name, self.key())
+    }
+
     pub fn save(&self) -> Result<()> {
         fs::create_dir_all(&self.dir)
             .map_err(|_| Error::local("Could not create the configuration directory."))?;

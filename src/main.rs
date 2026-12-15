@@ -6,6 +6,8 @@ use std::{
 
 mod api;
 mod auth;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod bridge;
 mod commands;
 mod files;
 
