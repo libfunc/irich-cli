@@ -122,6 +122,7 @@ mod codex {
         ReceiptLimit,
         Approval,
         Contaminated,
+        OverriddenPolicy,
     }
 
     fn limited_reply() -> String {
@@ -133,6 +134,7 @@ mod codex {
         root: tempfile::TempDir,
         socket: PathBuf,
         home: PathBuf,
+        _isolated_home: Option<tempfile::TempDir>,
         stop: Arc<AtomicBool>,
         calls: Arc<Mutex<Vec<Value>>>,
         local_deny: Arc<AtomicBool>,
@@ -154,8 +156,20 @@ mod codex {
                 .tempdir_in("/tmp")
                 .unwrap();
             let root_path = root.path().canonicalize().unwrap();
-            let home = root_path.join("codex");
-            fs::create_dir(&home).unwrap();
+            let isolated = (mode == ReplyMode::OverriddenPolicy).then(|| {
+                tempfile::Builder::new()
+                    .prefix("ic-policy-")
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir_in("/tmp")
+                    .unwrap()
+            });
+            let home = if let Some(isolated) = &isolated {
+                isolated.path().canonicalize().unwrap()
+            } else {
+                let path = root_path.join("codex");
+                fs::create_dir(&path).unwrap();
+                path
+            };
             let socket = root_path.join("app.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -202,6 +216,7 @@ mod codex {
                 root,
                 socket,
                 home,
+                _isolated_home: isolated,
                 stop,
                 calls,
                 local_deny,
@@ -295,8 +310,46 @@ mod codex {
                     assert_eq!(request["params"]["includeTurns"], false);
                     json!({"thread":{"id":request["params"]["threadId"],"ephemeral":false,"status":{"type":"idle"}}})
                 }
+                "config/read" if mode == ReplyMode::OverriddenPolicy => {
+                    let features = [
+                        "shell_tool",
+                        "apps",
+                        "hooks",
+                        "view_image",
+                        "image_generation",
+                        "goals",
+                        "multi_agent_v2",
+                        "tool_suggest",
+                        "plugins",
+                        "remote_plugin",
+                        "auth_elicitation",
+                        "computer_use",
+                        "request_permissions",
+                        "request_permissions_tool",
+                        "memory_tool",
+                        "search_tool",
+                    ];
+                    let mut disabled = features
+                        .into_iter()
+                        .map(|name| (name.to_owned(), json!(false)))
+                        .collect::<serde_json::Map<String, Value>>();
+                    disabled.insert("default_mode_request_user_input".to_owned(), json!(true));
+                    json!({"config":{"approval_policy":"never","sandbox_mode":"read-only",
+                        "web_search":"disabled","agents":{"enabled":false},"features":disabled}})
+                }
+                "mcpServerStatus/list" if mode == ReplyMode::OverriddenPolicy => {
+                    json!({"data":[],"nextCursor":null})
+                }
                 "thread/resume" => {
                     assert_eq!(request["params"]["excludeTurns"], true);
+                    if mode == ReplyMode::OverriddenPolicy {
+                        ws.send(Message::text(json!({"id":request["id"],"result":{
+                            "thread":{"id":request["params"]["threadId"],"turns":[]},
+                            "model":"gpt-5.4","modelProvider":"openai","approvalPolicy":"on-request",
+                            "sandbox":{"type":"dangerFullAccess"},"activePermissionProfile":null,
+                        }}).to_string())).unwrap();
+                        continue;
+                    }
                     json!({
                         "thread":{"id":request["params"]["threadId"]},"model":"fixture-model",
                         "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
@@ -570,6 +623,82 @@ mod codex {
             assert!(Instant::now() < deadline, "Missing {expected} in {events}");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn exclusive_recovery_refuses_live_native_policy_overrides() {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let app = App::spawn(ReplyMode::OverriddenPolicy);
+        add(config.path(), workspace.path(), &app.home);
+        let offer = success(share(config.path(), &app.socket, REQUESTED));
+        let attached = success(
+            bridge(config.path())
+                .args(["connect", offer["id"].as_str().unwrap()])
+                .output()
+                .unwrap(),
+        );
+        let id = attached["session_id"].as_str().unwrap();
+        let path = record_path(config.path(), id);
+        let mut old = record(&path);
+        let pid = old["control"]["process"]["pid"]
+            .as_u64()
+            .unwrap()
+            .to_string();
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-KILL", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let root = path.parent().unwrap().parent().unwrap().parent().unwrap();
+        let bin = workspace.path().join("codex-fixture");
+        fs::write(&bin, "#!/bin/sh\nprintf 'codex-cli 0.177.4\\n'\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        old["agent"]["mode"] = json!("irich_only");
+        old["agent"]["model"] = json!("gpt-5.4");
+        old["agent"]["binary"] = json!(bin);
+        old["owner"] = json!("managed");
+        old["control"] = Value::Null;
+        old["source"]["profile"] = json!({
+            "mode":"irich_only","inherited":false,"sandbox":"readOnly","approval_policy":"never","model":"gpt-5.4"
+        });
+        old["source"]["tools"] = json!({"root":root,"session":id});
+        fs::write(root.join("agents.json"), json!([old["agent"]]).to_string()).unwrap();
+        fs::write(&path, old.to_string()).unwrap();
+        let baseline = app.calls.lock().unwrap().len();
+
+        let rejected = error(
+            bridge(config.path())
+                .args(["recover", id])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(rejected["code"], "reconnect_required");
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap()
+                .contains("sandbox and approval policy"),
+            "{rejected}"
+        );
+        assert_eq!(record(&path)["stage"], "reconnect_required");
+        let calls = app.calls.lock().unwrap();
+        let reads: Vec<_> = calls[baseline..]
+            .iter()
+            .filter(|request| request["method"] == "thread/resume")
+            .collect();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(
+            reads[0]["params"],
+            json!({"threadId":REQUESTED,"excludeTurns":true})
+        );
+        assert!(
+            calls[baseline..]
+                .iter()
+                .all(|request| request["method"] != "thread/settings/update")
+        );
     }
 
     #[test]

@@ -366,6 +366,23 @@ impl Adapter for Codex {
             let cwd = source.socket.path.parent().ok_or_else(unavailable)?;
             let policy = Policy::new(&spec.agent, &[cwd])?;
             policy.verify_only(&mut rpc, cwd)?;
+            // Resuming a verified *loaded* thread without overrides returns
+            // its live settings. The metadata-only thread read lacks them.
+            let effective = rpc.request(
+                "thread/resume",
+                json!({"threadId":source.thread_id,"excludeTurns":true}),
+            )?;
+            if read_thread_id(&effective)? != source.thread_id
+                || !effective["thread"]["turns"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                || effective["modelProvider"] != "openai"
+            {
+                return Err(profile_error(
+                    "Codex did not confirm the live exclusive profile.",
+                ));
+            }
+            policy.effective_profile(&spec.agent, &effective, false)?;
             verify_exclusive_thread(&mut rpc, &policy.home, cwd, &source.thread_id)?;
         }
         rpc.check_queue(&source.thread_id)?;
@@ -851,7 +868,10 @@ impl Policy {
             && (sandbox != "readOnly"
                 || result["sandbox"]["networkAccess"] != false
                 || approval != "never"
-                || model != ONLY_MODEL)
+                || model != ONLY_MODEL
+                || !result
+                    .get("activePermissionProfile")
+                    .is_some_and(Value::is_null))
         {
             return Err(profile_error(
                 "Codex did not verify the exclusive profile's model, sandbox and approval policy.",
