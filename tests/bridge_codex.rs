@@ -65,6 +65,25 @@ fn agent_alias_survives_config_updates_and_origins_do_not_share_settings() {
     );
 }
 
+#[test]
+fn opaque_bridge_ids_can_start_with_a_hyphen() {
+    let config = tempfile::tempdir().unwrap();
+    let id = "-AAAAAAAAAAAAAAAAAAAAA";
+    for (action, code) in [
+        ("connect", "offer_unavailable"),
+        ("attach", "session_not_found"),
+        ("stop", "session_not_found"),
+        ("disconnect", "session_not_found"),
+        ("session-worker", "session_not_found"),
+    ] {
+        let output = bridge(config.path()).args([action, id]).output().unwrap();
+        assert!(!output.status.success(), "{action} accepted a missing ID");
+        let error = serde_json::from_slice::<Value>(&output.stderr)
+            .unwrap_or_else(|_| panic!("{action}: {}", String::from_utf8_lossy(&output.stderr)));
+        assert_eq!(error["code"], code, "{action}");
+    }
+}
+
 mod codex {
     use super::{Value, bridge};
     use serde_json::json;

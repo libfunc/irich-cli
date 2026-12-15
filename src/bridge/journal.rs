@@ -92,6 +92,8 @@ pub struct SessionRecord {
     #[serde(default)]
     pub offer_id: Option<String>,
     pub stage: Stage,
+    #[serde(default)]
+    pub starting_worker: Option<ProcessIdentity>,
     pub control: Option<ControlIdentity>,
     pub authorization: Option<String>,
     pub source: Option<Source>,

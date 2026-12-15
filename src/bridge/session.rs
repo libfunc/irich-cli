@@ -256,9 +256,9 @@ impl StateDir {
         }
         let path = self.record_path(&binding.session_id)?;
         let dir = path.parent().expect("session record has a directory");
-        let _lock = journal::lock(&dir.join("launch.lock"))?;
+        let launch_lock = journal::lock(&dir.join("launch.lock"))?;
         if path.exists() {
-            let record = self.record(&binding.session_id)?;
+            let record = self.verify_record(&binding.session_id, reconcile_startup(&path)?)?;
             let offer_id = offer.as_ref().map(|(id, _)| id.as_str());
             return existing_launch(record, &binding, offer_id);
         }
@@ -266,7 +266,7 @@ impl StateDir {
             Some((id, attachment)) => (Some(id), Some(attachment)),
             None => (None, None),
         };
-        let record = SessionRecord {
+        let mut record = SessionRecord {
             version: VERSION,
             context: self.context.clone(),
             binding,
@@ -279,6 +279,7 @@ impl StateDir {
             attachment,
             offer_id,
             stage: Stage::Starting,
+            starting_worker: None,
             control: None,
             authorization: Some(journal::random_token::<32>()?),
             source: None,
@@ -289,7 +290,6 @@ impl StateDir {
             completed_command_ids: Vec::new(),
             reason: None,
         };
-        record.save(&path)?;
         let config = self
             .root
             .parent()
@@ -323,7 +323,7 @@ impl StateDir {
                 Ok(())
             });
         }
-        let mut child = command
+        command
             .args([
                 "--origin",
                 &self.context.origin,
@@ -335,18 +335,24 @@ impl StateDir {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| Error::local("Could not start the local session worker."))?;
+            .stderr(Stdio::null());
+        let mut child = spawn_worker(&mut command, &path, &mut record)?;
+        drop(launch_lock);
         let result = wait_for_launch(&path, &mut child, Instant::now() + PROCESS_TIMEOUT);
         thread::spawn(move || {
-            let _ = child.wait();
+            if child.wait().is_ok() {
+                let _ = observe_record(&path);
+            }
         });
         result
     }
 
     pub fn record(&self, id: &str) -> Result<SessionRecord> {
-        let record = SessionRecord::load(&self.record_path(id)?)?;
+        let record = observe_record(&self.record_path(id)?)?;
+        self.verify_record(id, record)
+    }
+
+    fn verify_record(&self, id: &str, record: SessionRecord) -> Result<SessionRecord> {
         if record.context != self.context || record.binding.session_id != id {
             return Err(reconnect());
         }
@@ -358,7 +364,7 @@ impl StateDir {
         for directory in journal::entries(&self.root.join("sessions"))? {
             let path = directory.join("record.json");
             if path.is_file() {
-                let record = SessionRecord::load(&path)?;
+                let record = observe_record(&path)?;
                 if record.context != self.context {
                     return Err(reconnect());
                 }
@@ -418,6 +424,64 @@ fn existing_launch(
     Ok(record)
 }
 
+// The launcher holds launch.lock until the child identity is durable. The worker
+// takes the same lock before reading its record or starting a harness.
+fn spawn_worker(command: &mut Command, path: &Path, record: &mut SessionRecord) -> Result<Child> {
+    record.save(path)?;
+    let Ok(mut child) = command.spawn() else {
+        let reason = "Could not start the local session worker.";
+        mark_start_failed(path, record, reason)?;
+        return Err(Error::local(reason));
+    };
+    let published = ProcessIdentity::read(child.id()).and_then(|identity| {
+        record.starting_worker = Some(identity);
+        record.save(path)
+    });
+    if let Err(error) = published {
+        // The owned child has not passed the launch lock or verified its record.
+        let _ = child.kill();
+        let _ = child.wait();
+        mark_start_failed(path, record, "Could not publish the local worker identity.")?;
+        return Err(error);
+    }
+    Ok(child)
+}
+
+fn observe_record(path: &Path) -> Result<SessionRecord> {
+    let record = SessionRecord::load(path)?;
+    if record.stage != Stage::Starting {
+        return Ok(record);
+    }
+    let _lock = journal::lock(&path.with_file_name("launch.lock"))?;
+    reconcile_startup(path)
+}
+
+// The caller holds launch.lock, which prevents a new worker from activating.
+fn reconcile_startup(path: &Path) -> Result<SessionRecord> {
+    let mut record = SessionRecord::load(path)?;
+    if record.stage == Stage::Starting
+        && !record
+            .starting_worker
+            .as_ref()
+            .is_some_and(ProcessIdentity::is_live)
+    {
+        // A worker may have persisted its final state just before exiting.
+        record = SessionRecord::load(path)?;
+        if record.stage == Stage::Starting {
+            mark_start_failed(path, &mut record, "The local worker exited during startup.")?;
+        }
+    }
+    Ok(record)
+}
+
+fn mark_start_failed(path: &Path, record: &mut SessionRecord, reason: &str) -> Result<()> {
+    record.stage = Stage::ReconnectRequired;
+    record.starting_worker = None;
+    record.authorization = None;
+    record.reason = Some(reason.into());
+    record.save(path)
+}
+
 fn wait_for_launch(path: &Path, child: &mut Child, deadline: Instant) -> Result<SessionRecord> {
     loop {
         let record = SessionRecord::load(path)?;
@@ -440,14 +504,7 @@ fn wait_for_launch(path: &Path, child: &mut Child, deadline: Instant) -> Result<
         }
 
         if child.try_wait().map_err(|_| reconnect())?.is_some() {
-            // Read again after reaping so a final worker update wins over the older snapshot.
-            let mut final_record = SessionRecord::load(path)?;
-            if final_record.stage == Stage::Starting {
-                final_record.stage = Stage::ReconnectRequired;
-                final_record.authorization = None;
-                final_record.reason = Some("The local worker exited during startup.".into());
-                final_record.save(path)?;
-            }
+            let final_record = observe_record(path)?;
             return Err(Error::new(
                 6,
                 "reconnect_required",
@@ -467,15 +524,22 @@ fn wait_for_launch(path: &Path, child: &mut Child, deadline: Instant) -> Result<
 
 pub fn worker(state: &StateDir, id: &str) -> Result<()> {
     let path = state.record_path(id)?;
+    let launch_lock = journal::lock(&path.with_file_name("launch.lock"))?;
     let _lock = journal::try_lock(&path.with_file_name("worker.lock"))?;
-    let mut record = state.record(id)?;
-    if record.stage != Stage::Starting || record.authorization.is_none() {
+    let mut record = state.verify_record(id, SessionRecord::load(&path)?)?;
+    let process = ProcessIdentity::read(std::process::id())?;
+    if record.stage != Stage::Starting
+        || record.authorization.is_none()
+        || record.starting_worker.as_ref() != Some(&process)
+    {
         return Err(reconnect());
     }
+    drop(launch_lock);
     let result = run_worker(state, &path, &mut record);
     if let Err(error) = &result {
         record.reason = Some(error.message().to_owned());
         record.stage = Stage::ReconnectRequired;
+        record.starting_worker = None;
         record.authorization = None;
         record.control = None;
         if let Some(pending) = &mut record.pending {
@@ -528,6 +592,7 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
         }
     };
     record.stage = Stage::Ready;
+    record.starting_worker = None;
     record.source = Some(live.source.clone());
     record.terminal = live.terminal.clone();
     record.control = Some(control);
@@ -1062,6 +1127,7 @@ mod tests {
             attachment: None,
             offer_id: None,
             stage: Stage::Starting,
+            starting_worker: None,
             control: None,
             authorization: Some(journal::random_token::<32>().unwrap()),
             source: None,
@@ -1078,19 +1144,12 @@ mod tests {
     #[test]
     fn timed_out_launch_returns_the_existing_binding_and_does_not_spawn_again() {
         let (_runtime, state, mut record) = starting_session();
+        let path = state.record_path(&record.binding.session_id).unwrap();
+        let mut child =
+            spawn_worker(Command::new("/bin/sleep").arg("20"), &path, &mut record).unwrap();
+        let started = wait_for_launch(&path, &mut child, Instant::now()).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
         let binding = &record.binding;
-        let path = state.record_path(&binding.session_id).unwrap();
-        record.save(&path).unwrap();
-        let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
-        let observed = wait_for_launch(&path, &mut child, Instant::now());
-        let was_live = child.try_wait().unwrap().is_none();
-        if was_live {
-            child.kill().unwrap();
-            child.wait().unwrap();
-        }
-
-        let started = observed.unwrap();
-        assert!(was_live);
         assert_eq!(started.stage, Stage::Starting);
         assert_eq!(&started.binding, binding);
         let same = state.start(record.agent.clone(), binding.clone()).unwrap();
@@ -1112,6 +1171,57 @@ mod tests {
                 .consume_offer(&another_offer, Some(binding.clone()))
                 .is_err()
         );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn failed_worker_spawn_never_replays_as_starting() {
+        let (runtime, state, mut record) = starting_session();
+        let path = state.record_path(&record.binding.session_id).unwrap();
+        let mut command = Command::new(runtime.path().join("missing-worker"));
+        assert!(spawn_worker(&mut command, &path, &mut record).is_err());
+        let persisted = SessionRecord::load(&path).unwrap();
+        assert_eq!(persisted.stage, Stage::ReconnectRequired);
+        assert_eq!(
+            persisted.reason.as_deref(),
+            Some("Could not start the local session worker.")
+        );
+        assert!(persisted.authorization.is_none());
+        let replay = state
+            .start(record.agent.clone(), record.binding.clone())
+            .unwrap();
+        assert_eq!(replay.binding, record.binding);
+        assert_eq!(replay.stage, Stage::ReconnectRequired);
+        assert!(replay.authorization.is_none());
+        assert_eq!(
+            state.session_records().unwrap()[0].stage,
+            Stage::ReconnectRequired
+        );
+    }
+
+    #[test]
+    fn a_later_observer_detects_worker_exit_after_the_launch_wait() {
+        let (_runtime, state, mut record) = starting_session();
+        let path = state.record_path(&record.binding.session_id).unwrap();
+        let mut child =
+            spawn_worker(Command::new("/bin/sleep").arg("20"), &path, &mut record).unwrap();
+        let initial = wait_for_launch(&path, &mut child, Instant::now()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(initial.stage, Stage::Starting);
+        // No launcher or reaper has touched the journal since the initial deadline.
+        assert_eq!(SessionRecord::load(&path).unwrap().stage, Stage::Starting);
+        let later = state.session_records().unwrap().remove(0);
+        assert_eq!(later.binding, initial.binding);
+        assert_eq!(later.stage, Stage::ReconnectRequired);
+        assert!(later.authorization.is_none());
+        assert_eq!(
+            SessionRecord::load(&path).unwrap().stage,
+            Stage::ReconnectRequired
+        );
+        let replay = state.start(record.agent, record.binding).unwrap();
+        assert_eq!(replay.stage, Stage::ReconnectRequired);
     }
 
     #[test]

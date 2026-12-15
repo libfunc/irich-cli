@@ -51,7 +51,10 @@ enum Action {
     /// Show available offers and local session status for this CLI profile.
     Status,
     /// Enter or re-enter a detached local terminal.
-    Attach { session_id: String },
+    Attach {
+        #[arg(allow_hyphen_values = true)]
+        session_id: String,
+    },
     /// Start a new local conversation and return its session ID.
     ///
     /// If the worker is still starting, use bridge status to follow the same session.
@@ -60,13 +63,25 @@ enum Action {
         agent: String,
     },
     /// Connect a locally shared conversation without granting any website access.
-    Connect { offer_id: String },
+    Connect {
+        #[arg(allow_hyphen_values = true)]
+        offer_id: String,
+    },
     /// Stop a session and the terminal owned by its worker.
-    Stop { session_id: String },
+    Stop {
+        #[arg(allow_hyphen_values = true)]
+        session_id: String,
+    },
     /// Disconnect a session while leaving its external conversation running.
-    Disconnect { session_id: String },
+    Disconnect {
+        #[arg(allow_hyphen_values = true)]
+        session_id: String,
+    },
     #[command(hide = true)]
-    SessionWorker { session_id: String },
+    SessionWorker {
+        #[arg(allow_hyphen_values = true)]
+        session_id: String,
+    },
 }
 
 #[derive(Subcommand)]
