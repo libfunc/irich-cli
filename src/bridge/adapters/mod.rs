@@ -46,6 +46,8 @@ pub struct Source {
     pub socket: SocketIdentity,
     pub process: ProcessIdentity,
     pub profile: Option<EffectiveProfile>,
+    #[serde(default)]
+    pub tools: Option<super::tools::Scope>,
 }
 
 pub struct LaunchSpec<'a> {
@@ -53,6 +55,8 @@ pub struct LaunchSpec<'a> {
     pub runtime_dir: PathBuf,
     pub private_state: PathBuf,
     pub model: Option<String>,
+    pub resume_thread: Option<String>,
+    pub tools: Option<super::tools::Scope>,
     pub terminal_ready: &'a mut dyn FnMut(&TerminalTarget) -> Result<()>,
 }
 
@@ -160,8 +164,9 @@ pub fn open_claude(
     cfg: &AgentConfig,
     resume: &str,
     context: &super::journal::JournalContext,
+    root: &Path,
 ) -> Result<()> {
-    claude::open_interactive(cfg, resume, context)
+    claude::open_interactive(cfg, resume, context, root)
 }
 
 pub fn runtime_dir() -> Result<tempfile::TempDir> {

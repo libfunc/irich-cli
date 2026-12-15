@@ -1,0 +1,976 @@
+{
+  "major": 1,
+  "minor": 0,
+  "pair_start_request": {
+    "major": 1,
+    "minor": 0,
+    "name": "Research Mac",
+    "os": "macos",
+    "version": "0.1.0"
+  },
+  "pair_start_response": {
+    "major": 1,
+    "minor": 0,
+    "code": "AB34HJ79",
+    "pairing_secret": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+    "verification_uri": "https://i.rich/agents",
+    "expires_in_seconds": 600,
+    "poll_interval_seconds": 2
+  },
+  "pair_poll_request": {
+    "pairing_secret": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
+  },
+  "pair_poll_pending": {
+    "state": "pending"
+  },
+  "pair_poll_approved": {
+    "state": "approved",
+    "account": {
+      "id": "example-account",
+      "label": "i.rich • E47A"
+    },
+    "device": {
+      "name": "Research Mac",
+      "os": "macos",
+      "version": "0.1.0"
+    }
+  },
+  "pair_review_request": {
+    "code": "AB34HJ79"
+  },
+  "pair_review_response": {
+    "review_id": "AwMDAwMDAwMDAwMDAwMDAw",
+    "device": {
+      "name": "Research Mac",
+      "os": "macos",
+      "version": "0.1.0"
+    }
+  },
+  "pair_approve_request": {
+    "code": "AB34HJ79",
+    "review_id": "AwMDAwMDAwMDAwMDAwMDAw"
+  },
+  "pair_confirm_request": {
+    "pairing_secret": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+    "account_id": "example-account",
+    "approve": true
+  },
+  "pair_confirm_paired": {
+    "state": "paired",
+    "device_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+    "device_secret": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg"
+  },
+  "pair_confirm_declined": {
+    "state": "declined"
+  },
+  "devices": {
+    "items": [
+      {
+        "id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "name": "Research Mac",
+        "os": "macos",
+        "version": "0.1.0",
+        "revision": "1",
+        "online": false,
+        "revoked": false
+      }
+    ],
+    "next_cursor": null
+  },
+  "agents": {
+    "items": [
+      {
+        "id": "AgICAgICAgICAgICAgICAg",
+        "name": "Research",
+        "harness": "codex",
+        "version": "0.177.4",
+        "workspace_alias": "Research",
+        "profile": "workspace",
+        "capabilities": {
+          "new": true,
+          "attach_live": true,
+          "resume_same": true,
+          "terminal": true,
+          "correlate_turns": true,
+          "approvals": true,
+          "interrupt": true,
+          "profiles": [
+            "workspace"
+          ]
+        },
+        "profile_revision": "1",
+        "device_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "revision": "1",
+        "permissions": [],
+        "suggested_permissions": [
+          "analytics.read",
+          "boards.read"
+        ],
+        "revoked": false
+      }
+    ],
+    "next_cursor": null
+  },
+  "agent_ceiling_update": {
+    "id": "BQUFBQUFBQUFBQUFBQUFBQ",
+    "expected_revision": "1",
+    "permissions": [
+      "analytics.read",
+      "boards.read"
+    ]
+  },
+  "revoke": {
+    "id": "BgYGBgYGBgYGBgYGBgYGBg",
+    "expected_revision": "2"
+  },
+  "agent_catalog": {
+    "major": 1,
+    "minor": 0,
+    "id": "BAQEBAQEBAQEBAQEBAQEBA",
+    "type": "agent_catalog",
+    "payload": {
+      "agents": [
+        {
+          "id": "AgICAgICAgICAgICAgICAg",
+          "name": "Research",
+          "harness": "codex",
+          "version": "0.177.4",
+          "workspace_alias": "Research",
+          "profile": "workspace",
+          "capabilities": {
+            "new": true,
+            "attach_live": true,
+            "resume_same": true,
+            "terminal": true,
+            "correlate_turns": true,
+            "approvals": true,
+            "interrupt": true,
+            "profiles": [
+              "workspace"
+            ]
+          },
+          "profile_revision": "1"
+        }
+      ]
+    }
+  },
+  "agent_removed": {
+    "major": 1,
+    "minor": 0,
+    "id": "BgYGBgYGBgYGBgYGBgYGBg",
+    "type": "agent_removed",
+    "payload": {
+      "id": "AgICAgICAgICAgICAgICAg",
+      "profile_revision": "1"
+    }
+  },
+  "chats": {
+    "items": [
+      {
+        "id": "CQkJCQkJCQkJCQkJCQkJCQ",
+        "agent_id": "AgICAgICAgICAgICAgICAg",
+        "device_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "title": "Research chat",
+        "source": "managed",
+        "profile": "workspace",
+        "permissions": [
+          "analytics.read"
+        ],
+        "revision": "3",
+        "updated_at": "2026-12-15T14:00:00Z",
+        "preview": "Review the wallet.",
+        "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+        "generation": "1",
+        "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+        "grant_revision": "1",
+        "status": "working"
+      }
+    ],
+    "next_cursor": null,
+    "history_generation": "1",
+    "enabled": true
+  },
+  "offers": {
+    "items": [
+      {
+        "id": "Dw8PDw8PDw8PDw8PDw8PDw",
+        "agent_id": "AgICAgICAgICAgICAgICAg",
+        "device_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "label": "Open research",
+        "profile": "workspace",
+        "expires_at": "2026-12-15T14:10:00Z"
+      }
+    ],
+    "next_cursor": null
+  },
+  "messages": {
+    "items": [
+      {
+        "id": "DAwMDAwMDAwMDAwMDAwMDA",
+        "seq": "3",
+        "role": "user",
+        "text": "Review the wallet.",
+        "references": [],
+        "steps": [],
+        "results": []
+      }
+    ],
+    "next_cursor": null
+  },
+  "create_chat": {
+    "id": "CwsLCwsLCwsLCwsLCwsLCw",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "history_generation": "1",
+    "title": "Research chat",
+    "agent_id": "AgICAgICAgICAgICAgICAg",
+    "expected_revision": "2",
+    "profile": "workspace",
+    "permissions": [
+      "analytics.read"
+    ]
+  },
+  "resume_chat": {
+    "id": "EhISEhISEhISEhISEhISEg",
+    "type": "resume",
+    "expected_revision": "11",
+    "permissions": [
+      "analytics.read"
+    ]
+  },
+  "send_message": {
+    "id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "expected_revision": "2",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "text": "Review the wallet.",
+    "references": []
+  },
+  "decide_approval": {
+    "id": "ExMTExMTExMTExMTExMTEw",
+    "expected_revision": "5",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "decision": "allow_once"
+  },
+  "delete_chat": {
+    "id": "GxsbGxsbGxsbGxsbGxsbGw",
+    "expected_revision": "3",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA"
+  },
+  "delete_history": {
+    "id": "FBQUFBQUFBQUFBQUFBQUFA",
+    "history_generation": "1"
+  },
+  "conversation_offer": {
+    "major": 1,
+    "minor": 0,
+    "id": "Dw8PDw8PDw8PDw8PDw8PDw",
+    "type": "conversation_offer",
+    "payload": {
+      "agent_id": "AgICAgICAgICAgICAgICAg",
+      "source_id": "Dg4ODg4ODg4ODg4ODg4ODg",
+      "label": "Open research",
+      "profile": "workspace",
+      "expires_at": "2026-12-15T14:10:00Z"
+    }
+  },
+  "start_session": {
+    "major": 1,
+    "minor": 0,
+    "id": "CwsLCwsLCwsLCwsLCwsLCw",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "type": "start_session",
+    "payload": {
+      "agent_id": "AgICAgICAgICAgICAgICAg",
+      "profile_revision": "1",
+      "history_generation": "1",
+      "profile": "workspace",
+      "permissions": [
+        "analytics.read"
+      ],
+      "source": "managed",
+      "source_id": "Dg4ODg4ODg4ODg4ODg4ODg",
+      "resume": false
+    }
+  },
+  "bridge_turn": {
+    "major": 1,
+    "minor": 0,
+    "id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "type": "turn",
+    "payload": {
+      "text": "Review the wallet.",
+      "references": []
+    }
+  },
+  "command_stage": {
+    "major": 1,
+    "minor": 0,
+    "id": "FRUVFRUVFRUVFRUVFRUVFQ",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "type": "command_stage",
+    "payload": {
+      "command_id": "DAwMDAwMDAwMDAwMDAwMDA",
+      "stage": "started"
+    }
+  },
+  "session_ready": {
+    "major": 1,
+    "minor": 0,
+    "id": "FhYWFhYWFhYWFhYWFhYWFg",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "type": "session_state",
+    "payload": {
+      "source_id": "Dg4ODg4ODg4ODg4ODg4ODg",
+      "status": "ready"
+    }
+  },
+  "turn_result": {
+    "major": 1,
+    "minor": 0,
+    "id": "EBAQEBAQEBAQEBAQEBAQEA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "type": "turn_result",
+    "payload": {
+      "outcome": "completed",
+      "text": "Summary saved.",
+      "steps": [],
+      "results": []
+    }
+  },
+  "approval_requested": {
+    "major": 1,
+    "minor": 0,
+    "id": "FxcXFxcXFxcXFxcXFxcXFw",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "approval_requested",
+    "payload": {
+      "action": "Write report",
+      "scope": "Research workspace",
+      "request_fingerprint": "ERERERERERERERERERERERERERERERERERERERERERE",
+      "expires_in_seconds": 60
+    }
+  },
+  "approval_sending": {
+    "id": "FxcXFxcXFxcXFxcXFxcXFw",
+    "seq": "8",
+    "role": "assistant",
+    "text": "",
+    "references": [],
+    "steps": [],
+    "results": [],
+    "approval": {
+      "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+      "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+      "action": "Write report",
+      "scope": "Research workspace",
+      "status": "sending"
+    }
+  },
+  "approval_resolved": {
+    "major": 1,
+    "minor": 0,
+    "id": "GBgYGBgYGBgYGBgYGBgYGA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "approval_resolved",
+    "payload": {
+      "status": "allowed",
+      "request_fingerprint": "ERERERERERERERERERERERERERERERERERERERERERE"
+    }
+  },
+  "durable_event_receipt": {
+    "major": 1,
+    "minor": 0,
+    "id": "GRkZGRkZGRkZGRkZGRkZGQ",
+    "type": "event_receipt",
+    "payload": {
+      "id": "EBAQEBAQEBAQEBAQEBAQEA",
+      "seq": "9",
+      "replay": false
+    }
+  },
+  "history_reset": {
+    "major": 1,
+    "minor": 0,
+    "id": "GhoaGhoaGhoaGhoaGhoaGg",
+    "type": "history_reset",
+    "payload": {
+      "history_generation": "2"
+    }
+  },
+  "tool_list": {
+    "major": 1,
+    "minor": 0,
+    "id": "HBwcHBwcHBwcHBwcHBwcHA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "tool_list",
+    "payload": {}
+  },
+  "tool_catalog": {
+    "major": 1,
+    "minor": 0,
+    "id": "HR0dHR0dHR0dHR0dHR0dHQ",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "tool_catalog",
+    "payload": {
+      "tools": [
+        {
+          "name": "get_board",
+          "description": "Read an accessible board.",
+          "input_schema": {
+            "type": "object"
+          },
+          "output_schema": {
+            "type": "object"
+          }
+        }
+      ]
+    }
+  },
+  "tool_call": {
+    "major": 1,
+    "minor": 0,
+    "id": "Hh4eHh4eHh4eHh4eHh4eHg",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "tool_call",
+    "payload": {
+      "name": "get_board",
+      "arguments": {
+        "board_id": "solana-market"
+      }
+    }
+  },
+  "tool_result": {
+    "major": 1,
+    "minor": 0,
+    "id": "Hx8fHx8fHx8fHx8fHx8fHw",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "tool_result",
+    "payload": {
+      "result": {
+        "version": 1
+      }
+    }
+  },
+  "tool_failure": {
+    "major": 1,
+    "minor": 0,
+    "id": "ICAgICAgICAgICAgICAgIA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "tool_result",
+    "payload": {
+      "error": {
+        "code": "permission_denied",
+        "message": "Permission required.",
+        "retryable": false,
+        "required_permission": "boards.read"
+      }
+    }
+  },
+  "download_request": {
+    "major": 1,
+    "minor": 0,
+    "id": "ISEhISEhISEhISEhISEhIQ",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "transfer_request",
+    "payload": {
+      "direction": "download",
+      "selection": {
+        "kind": "dataset",
+        "reference": {
+          "kind": "dataset",
+          "id": "5p9pgsaf31871",
+          "version": {
+            "version": 1
+          }
+        },
+        "columns": [
+          "weight"
+        ],
+        "format": "csv"
+      }
+    }
+  },
+  "upload_request": {
+    "major": 1,
+    "minor": 0,
+    "id": "IiIiIiIiIiIiIiIiIiIiIg",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "transfer_request",
+    "payload": {
+      "direction": "upload",
+      "result_id": "KCgoKCgoKCgoKCgoKCgoKA",
+      "sha256": "KSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSk",
+      "bytes": "1024",
+      "format": "csv",
+      "expected_revision": 0,
+      "title": "Weights",
+      "mode": "create",
+      "provenance": {
+        "source": "Local calculation",
+        "methodology": "",
+        "observed_at": null,
+        "coverage": []
+      }
+    }
+  },
+  "transfer_permit": {
+    "major": 1,
+    "minor": 0,
+    "id": "IyMjIyMjIyMjIyMjIyMjIw",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "transfer_permit",
+    "payload": {
+      "direction": "upload",
+      "permit": "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio",
+      "expires_in_seconds": 120,
+      "max_bytes": "1024"
+    }
+  },
+  "error": {
+    "code": "outcome_unknown",
+    "message": "The command outcome is unknown. Check the local terminal."
+  },
+  "upgrade_required": {
+    "major": 1,
+    "minor": 0,
+    "id": "MDAwMDAwMDAwMDAwMDAwMA",
+    "type": "error",
+    "payload": {
+      "code": "upgrade_required",
+      "message": "Update i.rich or the bridge to a compatible protocol version."
+    }
+  },
+  "bridge_hello": {
+    "major": 1,
+    "minor": 0,
+    "id": "MTExMTExMTExMTExMTExMQ",
+    "type": "bridge_hello",
+    "payload": {}
+  },
+  "bridge_welcome": {
+    "major": 1,
+    "minor": 0,
+    "id": "MTExMTExMTExMTExMTExMQ",
+    "type": "bridge_welcome",
+    "payload": {
+      "bindings": [
+        {
+          "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+          "agent_id": "AgICAgICAgICAgICAgICAg",
+          "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+          "generation": "1",
+          "revision": "1",
+          "history_generation": "1",
+          "source_id": "Dg4ODg4ODg4ODg4ODg4ODg",
+          "status": "working",
+          "seq": "3",
+          "permissions": [
+            "analytics.read"
+          ],
+          "turn_id": "DAwMDAwMDAwMDAwMDAwMDA"
+        }
+      ],
+      "pending": [
+        {
+          "id": "DAwMDAwMDAwMDAwMDAwMDA",
+          "type": "turn",
+          "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+          "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+          "generation": "1",
+          "revision": "1",
+          "source_id": "Dg4ODg4ODg4ODg4ODg4ODg",
+          "seq": "3",
+          "stage": "accepted",
+          "turn_id": "DAwMDAwMDAwMDAwMDAwMDA"
+        }
+      ]
+    }
+  },
+  "bridge_bindings": {
+    "major": 1,
+    "minor": 0,
+    "id": "MjIyMjIyMjIyMjIyMjIyMg",
+    "type": "bridge_bindings",
+    "payload": {
+      "bindings": [
+        {
+          "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+          "agent_id": "AgICAgICAgICAgICAgICAg",
+          "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+          "generation": "1",
+          "revision": "1",
+          "history_generation": "1",
+          "source_id": "Dg4ODg4ODg4ODg4ODg4ODg",
+          "status": "working",
+          "seq": "3",
+          "permissions": [
+            "analytics.read"
+          ],
+          "turn_id": "DAwMDAwMDAwMDAwMDAwMDA"
+        }
+      ]
+    }
+  },
+  "bridge_reconcile": {
+    "major": 1,
+    "minor": 0,
+    "id": "MzMzMzMzMzMzMzMzMzMzMw",
+    "type": "bridge_reconcile",
+    "payload": {
+      "commands": [
+        {
+          "id": "DAwMDAwMDAwMDAwMDAwMDA",
+          "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+          "generation": "1",
+          "revision": "1",
+          "source_id": "Dg4ODg4ODg4ODg4ODg4ODg",
+          "disposition": "retained"
+        }
+      ],
+      "missing_sessions": []
+    }
+  },
+  "bridge_ready": {
+    "major": 1,
+    "minor": 0,
+    "id": "MzMzMzMzMzMzMzMzMzMzMw",
+    "type": "bridge_ready",
+    "payload": {}
+  },
+  "browser_ticket": {
+    "ticket": "LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0",
+    "expires_in_seconds": 30
+  },
+  "browser_hello": {
+    "major": 1,
+    "minor": 0,
+    "id": "NDQ0NDQ0NDQ0NDQ0NDQ0NA",
+    "type": "browser_hello",
+    "payload": {
+      "ticket": "LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0"
+    }
+  },
+  "browser_ready": {
+    "major": 1,
+    "minor": 0,
+    "id": "NDQ0NDQ0NDQ0NDQ0NDQ0NA",
+    "type": "browser_ready",
+    "payload": {
+      "history_generation": "1"
+    }
+  },
+  "subscribe": {
+    "major": 1,
+    "minor": 0,
+    "id": "NTU1NTU1NTU1NTU1NTU1NQ",
+    "type": "subscribe",
+    "payload": {
+      "history_generation": "1",
+      "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+      "after": "2"
+    }
+  },
+  "subscribed": {
+    "major": 1,
+    "minor": 0,
+    "id": "NTU1NTU1NTU1NTU1NTU1NQ",
+    "type": "subscribed",
+    "payload": {
+      "history_generation": "1",
+      "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+      "after": "2"
+    }
+  },
+  "chat_updated": {
+    "major": 1,
+    "minor": 0,
+    "id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "type": "chat_updated",
+    "payload": {
+      "seq": "3",
+      "chat": {
+        "id": "CQkJCQkJCQkJCQkJCQkJCQ",
+        "agent_id": "AgICAgICAgICAgICAgICAg",
+        "device_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "title": "Research chat",
+        "source": "managed",
+        "profile": "workspace",
+        "permissions": [
+          "analytics.read"
+        ],
+        "revision": "3",
+        "updated_at": "2026-12-15T14:00:00Z",
+        "preview": "Review the wallet.",
+        "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+        "generation": "1",
+        "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+        "grant_revision": "1",
+        "status": "working"
+      },
+      "message": {
+        "id": "DAwMDAwMDAwMDAwMDAwMDA",
+        "seq": "3",
+        "role": "user",
+        "text": "Review the wallet.",
+        "references": [],
+        "steps": [],
+        "results": []
+      }
+    }
+  },
+  "chat_deleted": {
+    "major": 1,
+    "minor": 0,
+    "id": "NjY2NjY2NjY2NjY2NjY2Ng",
+    "type": "chat_deleted",
+    "payload": {
+      "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ"
+    }
+  },
+  "refresh": {
+    "major": 1,
+    "minor": 0,
+    "id": "Nzc3Nzc3Nzc3Nzc3Nzc3Nw",
+    "type": "refresh",
+    "payload": {}
+  },
+  "turn_fragment": {
+    "major": 1,
+    "minor": 0,
+    "id": "ODg4ODg4ODg4ODg4ODg4OA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "type": "turn_fragment",
+    "payload": {
+      "index": "0",
+      "text": "Summary"
+    }
+  },
+  "tab_bind": {
+    "major": 1,
+    "minor": 0,
+    "id": "OTk5OTk5OTk5OTk5OTk5OQ",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "type": "tab_bind",
+    "payload": {
+      "tab_id": "Li4uLi4uLi4uLi4uLi4uLg",
+      "route_generation": "1",
+      "sections": [
+        "wallet"
+      ]
+    }
+  },
+  "tab_binding": {
+    "major": 1,
+    "minor": 0,
+    "id": "Ojo6Ojo6Ojo6Ojo6Ojo6Og",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "type": "tab_binding",
+    "payload": {
+      "tab_id": "Li4uLi4uLi4uLi4uLi4uLg",
+      "route_generation": "1",
+      "sections": [
+        "wallet"
+      ],
+      "proof": "Ly8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8"
+    }
+  },
+  "tab_route": {
+    "major": 1,
+    "minor": 0,
+    "id": "Ozs7Ozs7Ozs7Ozs7Ozs7Ow",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "type": "tab_route",
+    "payload": {
+      "tab_id": "Li4uLi4uLi4uLi4uLi4uLg",
+      "route_generation": "2"
+    }
+  },
+  "tab_unbind": {
+    "major": 1,
+    "minor": 0,
+    "id": "PDw8PDw8PDw8PDw8PDw8PA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "type": "tab_unbind",
+    "payload": {
+      "tab_id": "Li4uLi4uLi4uLi4uLi4uLg"
+    }
+  },
+  "tab_request": {
+    "major": 1,
+    "minor": 0,
+    "id": "PT09PT09PT09PT09PT09PQ",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "tab_request",
+    "payload": {
+      "tab_id": "Li4uLi4uLi4uLi4uLi4uLg",
+      "route_generation": "1",
+      "type": "snapshot"
+    }
+  },
+  "tab_reply": {
+    "major": 1,
+    "minor": 0,
+    "id": "Pj4-Pj4-Pj4-Pj4-Pj4-Pg",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "tab_reply",
+    "payload": {
+      "tab_id": "Li4uLi4uLi4uLi4uLi4uLg",
+      "route_generation": "1",
+      "ok": true,
+      "result": []
+    }
+  },
+  "tab_failure": {
+    "major": 1,
+    "minor": 0,
+    "id": "Pz8_Pz8_Pz8_Pz8_Pz8_Pw",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "tab_reply",
+    "payload": {
+      "tab_id": "Li4uLi4uLi4uLi4uLi4uLg",
+      "route_generation": "1",
+      "ok": false,
+      "error": {
+        "code": "stale_control",
+        "message": "The tab control has changed. Refresh the active tab."
+      },
+      "completed_steps": [
+        0
+      ]
+    }
+  },
+  "send_with_upload": {
+    "upload_result": true,
+    "id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "expected_revision": "2",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "text": "Calculate weights and upload the result.",
+    "references": []
+  },
+  "turn_with_upload": {
+    "major": 1,
+    "minor": 0,
+    "id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "type": "turn",
+    "payload": {
+      "upload_result": true,
+      "text": "Calculate weights and upload the result.",
+      "references": []
+    }
+  },
+  "upload_receipt": {
+    "id": "5p9pgsaf31871",
+    "version": 1,
+    "revision": 1
+  }
+}

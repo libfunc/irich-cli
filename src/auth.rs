@@ -37,6 +37,15 @@ pub struct Profile {
 }
 
 impl Profile {
+    #[cfg(test)]
+    pub(crate) fn fixture(origin: &str, dir: PathBuf) -> Self {
+        Self {
+            origin: parse_origin(origin).unwrap(),
+            name: "fixture".to_owned(),
+            dir,
+        }
+    }
+
     pub fn load(name: &str, origin: Option<&str>) -> Result<Self> {
         if name.is_empty()
             || name.len() > 48

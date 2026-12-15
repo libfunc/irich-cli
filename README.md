@@ -81,6 +81,44 @@ irich history cancel JOB_ID --json
 
 Coverage checks do not schedule work. Backfills need explicit consent and run on the server. Repeat `--wallet` to include additional addresses. Review the resulting coverage before rerunning the query.
 
+## Connected Agents
+
+Pair one origin and CLI profile at a time. Open the printed i.rich page on either device, enter the short code, then confirm the account in your CLI terminal.
+
+```sh
+irich --profile research bridge pair --label "Research workstation"
+irich --profile research bridge agent add research --harness codex \
+  --workspace /path/to/research --codex-home /path/to/private-codex-home
+irich --profile research bridge run
+irich --profile research bridge status
+```
+
+Pairing uses a separate device credential in the OS keyring. On Linux `bridge pair --storage file` explicitly selects an owner-only file under the selected CLI configuration directory. Use it for a dedicated user when the Secret Service is unavailable. A non-interactive pairing invocation requires the exact approving account ID through `--account`. `--origin` and `--profile` select distinct credentials, agent configurations and local histories. Custom service certificates can be supplied with `--ca-cert`.
+
+The device makes one outbound WSS connection. Agents authenticate directly with Codex or Claude Code in their selected local configurations. On reconnect the bridge checks the original session and reports the durable outcome of commands it has already received. For an unknown outcome, check the original terminal before sending a new request.
+
+Install startup only when you want the user service to start independently of your terminal.
+
+```sh
+irich --profile research bridge service install
+irich --profile research bridge service status
+irich --profile research bridge service disable
+```
+
+The status reports the LaunchAgent or systemd user unit path. On macOS use the signed-in user's graphical login session. On a Linux VPS, the system needs an available user systemd manager. Continued service after logout depends on the host's user manager and login settings. Check the unit with `journalctl --user -u UNIT` on Linux or the reported label with `launchctl print gui/$(id -u)/LABEL` on macOS. The service inherits the selected explicit origin, profile, configuration directory and optional CA location.
+
+Revoke the device in **Account → Devices & agents** to end its server authorization. Use `bridge unpair` after stopping `bridge run` and disabling any installed startup service to remove its local credential. Local sessions can still be opened in their original terminals as allowed by each harness.
+
+### Tools and files
+
+Managed Codex installs app-server tools on a single identified thread. The bridge checks the native source, the local worker process and the active turn before forwarding a call. Existing Codex sources keep their original tool inventory. An existing source without verified native i.rich tools can still carry the attributed conversation, and tool work stays in its terminal. Claude Code uses its approved native channel and a grant scoped to the attached conversation. Local terminal requests use the chat's server tools when attributable to that dialogue, with website tab actions reserved for the selected website turn.
+
+The **i.rich only** profile is available for a new managed Codex conversation using the verified Codex 0.177.4 and `gpt-5.4` combination in a dedicated private Codex profile. Configure the pair locally with `--profile-mode irich-only --model gpt-5.4`. The bridge checks the effective tool configuration, isolated working directory, read-only sandbox, disabled network access and empty external MCP inventory before the conversation becomes ready. The model receives i.rich tools plus the built-in ability to ask the owner a question in the original terminal and to finish its reply. This profile excludes local shell, file, plugin and unrelated MCP tools. Claude Code's i.rich only profile is unavailable. In Claude Code 2.1.331 the strict MCP option excludes an installed plugin's MCP server. The explicit raw MCP configuration can keep the tool inventory restricted, while standard Channels requires an approved plugin.
+
+Use **Share tab** in i.rich to bind one tab to a chat. Route and grant changes expire earlier tab requests. Browser actions and server tools use their respective grants. Only the safe result leaves the native tool process.
+
+For a local calculation, allocate an output using the i.rich file tool, write the CSV, JSONL or Parquet to that file, then register the allocation ID. The owner must request upload in the website chat, either in that turn or a later turn of the same connection. The bridge verifies the stored bytes and sends them using a one-use server permit. A subsequent chat can read workspace files locally if its profile permits that access. Upload authorization remains tied to the original chat and calculation. Workspace input and output files remain on the device after disconnect or deletion of an i.rich chat.
+
 ## Local Claude Code bridge
 
 Claude Code 2.1.331 needs a first-party Anthropic login in the selected local configuration and Channels enabled for the account or organization. For a standard launch, select an installed, approved channel plugin using `--claude-channel-plugin PLUGIN@MARKETPLACE`. The plugin's manifest registers an MCP server named `irich` with this command contract.
@@ -139,4 +177,4 @@ cargo fmt --check
 cargo clippy --locked --all-targets
 ```
 
-The integration tests launch the actual binary with a loopback HTTP fixture and an in-memory credential adapter. The adapter is excluded from release builds. It keeps synthetic test credentials out of the user's Keychain.
+The integration tests launch the actual binary with local HTTP and WebSocket fixtures. OAuth tests use an in-memory credential adapter excluded from release builds. The Connected protocol export is in `contracts/connected/` and comes from the server's `just bindings` command. The fixtures use synthetic credentials.

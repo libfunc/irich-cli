@@ -21,6 +21,7 @@ use super::{
     config::ProfileMode,
     journal,
     terminal::{ProcessIdentity, owner_uid},
+    tools,
 };
 use crate::api::{Error, Result};
 
@@ -50,6 +51,8 @@ pub struct ChannelConfig {
     pub resumed: bool,
     #[serde(default)]
     pub workspace_scope: Option<claude_workspace::Scope>,
+    #[serde(default)]
+    pub tool_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -141,11 +144,31 @@ pub fn serve(directory: &Path) -> Result<()> {
 
     let mut output = io::stdout().lock();
     let mut state = ChannelState::default();
+    let (results, replies) = mpsc::channel::<(Value, Option<String>, Value)>();
     while parent.is_live() {
         match receive.try_recv() {
-            Ok(message) => state.mcp(message, &mut output)?,
+            Ok(message) => state.mcp(message, &mut output, &cfg, &results)?,
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+        for (id, nonce, value) in replies.try_iter() {
+            state.pending_tools = state.pending_tools.saturating_sub(1);
+            let value = if match (&state.current, &nonce) {
+                (Some(current), Some(nonce)) => {
+                    &current.reply_id == nonce && current.answer.is_none()
+                }
+                (None, None) => true,
+                _ => false,
+            } {
+                value
+            } else {
+                tools::tool_error("grant_changed")
+            };
+            let result = tool_result(&value.to_string(), value.get("error").is_some());
+            write_frame(
+                &mut output,
+                &json!({"jsonrpc":"2.0","id":id,"result":result}),
+            )?;
         }
         match listener.accept() {
             Ok((stream, _)) => {
@@ -166,6 +189,7 @@ struct ChannelState {
     discovered: bool,
     current: Option<RemoteRequest>,
     admission: Admission,
+    pending_tools: usize,
 }
 
 struct RemoteRequest {
@@ -177,7 +201,13 @@ struct RemoteRequest {
 }
 
 impl ChannelState {
-    fn mcp(&mut self, message: Value, output: &mut impl Write) -> Result<()> {
+    fn mcp(
+        &mut self,
+        message: Value,
+        output: &mut impl Write,
+        cfg: &ChannelConfig,
+        results: &mpsc::Sender<(Value, Option<String>, Value)>,
+    ) -> Result<()> {
         let id = &message["id"];
         let params = &message["params"];
         if message["jsonrpc"] != "2.0" {
@@ -194,7 +224,7 @@ impl ChannelState {
                     "protocolVersion": "2025-11-25",
                     "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
                     "capabilities": {"experimental": {"claude/channel": {}}, "tools": {}},
-                    "instructions": "Only for a channel message from irich: call acknowledge with its reply_id before any work, then reply once with the same reply_id and the answer. Never use either tool for local terminal messages. The recipient is fixed to the original message."
+                    "instructions": "Only for a channel message from irich: acknowledge its reply_id before any work, pass that reply_id to i.rich tools, then reply once with the same reply_id. For a local terminal message omit reply_id and use only listed i.rich tools. A local turn cannot operate a website tab."
                 })
             }
             Some("notifications/initialized") => {
@@ -203,12 +233,33 @@ impl ChannelState {
             }
             Some("tools/list") if self.initialized => {
                 self.discovered = true;
-                json!({"tools": [
-                    tool("acknowledge", "Acknowledge the current irich channel request.", false),
+                let mut available = vec![
+                    tool(
+                        "acknowledge",
+                        "Acknowledge the current irich channel request.",
+                        false,
+                    ),
                     tool("reply", "Reply to the current irich channel request.", true),
-                ]})
+                ];
+                if cfg.tool_root.is_some() {
+                    available.extend(tools::definitions().into_iter().map(|mut tool| {
+                        tool["inputSchema"]["properties"]["reply_id"] = json!({"type":"string"});
+                        tool
+                    }));
+                }
+                json!({"tools":available})
             }
-            Some("tools/call") if self.discovered => self.tool_call(params),
+            Some("tools/call") if self.discovered => {
+                let name = params["name"].as_str().unwrap_or_default();
+                if name.starts_with("irich_") {
+                    if self.dispatch_tool(id, params, cfg, results) {
+                        return Ok(());
+                    }
+                    tool_result("No matching active channel request.", true)
+                } else {
+                    self.tool_call(params)
+                }
+            }
             Some("ping") => json!({}),
             // Claude's permission relay has no turn identity or resolution evidence.
             // Leave those prompts in the native terminal, including when a turn is active.
@@ -223,6 +274,53 @@ impl ChannelState {
             }
         };
         write_frame(output, &json!({"jsonrpc":"2.0", "id": id, "result":result}))
+    }
+
+    fn dispatch_tool(
+        &mut self,
+        id: &Value,
+        params: &Value,
+        cfg: &ChannelConfig,
+        results: &mpsc::Sender<(Value, Option<String>, Value)>,
+    ) -> bool {
+        let Some(root) = &cfg.tool_root else {
+            return false;
+        };
+        let current = match &self.current {
+            Some(request)
+                if params["arguments"]["reply_id"] == request.reply_id
+                    && request.accepted
+                    && request.answer.is_none()
+                    && Instant::now() < request.deadline =>
+            {
+                Some(request)
+            }
+            None if params["arguments"].get("reply_id").is_none() => None,
+            _ => return false,
+        };
+        if self.pending_tools >= 8 || id.is_null() {
+            return false;
+        }
+        let Some(mut args) = params["arguments"].as_object().cloned() else {
+            return false;
+        };
+        args.remove("reply_id");
+        self.pending_tools += 1;
+        let correlation = current.map(|request| request.reply_id.clone());
+        let proof = tools::Proof::Claude {
+            thread: cfg.thread_id.clone(),
+            command: current.map(|request| request.command_id.clone()),
+        };
+        let root = root.clone();
+        let id = id.clone();
+        let name = params["name"].as_str().unwrap_or_default().to_owned();
+        let results = results.clone();
+        thread::spawn(move || {
+            let response = tools::invoke(&root, proof, &name, Value::Object(args))
+                .unwrap_or_else(|error| tools::tool_error(error.code()));
+            let _ = results.send((id, correlation, response));
+        });
+        true
     }
 
     fn tool_call(&mut self, params: &Value) -> Value {

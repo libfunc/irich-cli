@@ -2,11 +2,16 @@ mod adapters;
 mod approvals;
 mod channel;
 mod claude_workspace;
+mod client;
 mod config;
 mod delivery;
 mod journal;
+mod pair;
+mod service;
 mod session;
 mod terminal;
+mod tools;
+mod transfer;
 
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -52,6 +57,25 @@ enum Action {
         #[arg(long)]
         socket: PathBuf,
     },
+    /// Pair this device with the selected i.rich origin and account.
+    Pair {
+        #[arg(long, default_value = "Research device")]
+        label: String,
+        /// Explicitly select the exact account ID for non-interactive pairing.
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, value_enum, default_value = "keyring")]
+        storage: pair::Storage,
+    },
+    /// Maintain the outbound device connection.
+    Run,
+    /// Manage explicitly installed per-user startup.
+    Service {
+        #[command(subcommand)]
+        action: service::Action,
+    },
+    /// Forget the pairing on this device.
+    Unpair,
     /// Show available offers and local session status for this CLI profile.
     Status,
     /// Enter or re-enter a detached local terminal.
@@ -122,13 +146,17 @@ impl BridgeCommand {
     fn execute_local(
         &self,
         profile: &Profile,
-        _ca_cert: Option<&Path>,
+        ca_cert: Option<&Path>,
         machine: bool,
     ) -> Result<()> {
         if let Action::ClaudeChannel { runtime } = &self.action {
             return channel::serve(runtime);
         }
         let state = StateDir::open(profile)?;
+        let credentials = pair::Credentials {
+            state: &state,
+            profile,
+        };
         let value = match &self.action {
             Action::Doctor { agent } => doctor(&state, agent.as_deref())?,
             Action::Agent { command } => match command {
@@ -147,7 +175,46 @@ impl BridgeCommand {
                 let offer = state.share(&state.agent(agent)?, socket, thread)?;
                 offer_summary(&offer)
             }
+            Action::Pair {
+                label,
+                account,
+                storage,
+            } => {
+                let _lock = journal::try_lock(&state.root.join("device.lock"))?;
+                if !credentials.display()?.is_null() {
+                    return Err(Error::usage(
+                        "Unpair the existing device before replacing its credentials.",
+                    ));
+                }
+                let client = client::BridgeClient::new(profile, &state, ca_cert)?;
+                let (identity, account) = client.pair(label, account.as_deref())?;
+                credentials.save(&identity, account, *storage)?;
+                delivery::RelayJournal::initialize(&state, &identity.id)?;
+                credentials.display()?
+            }
+            Action::Run => {
+                let _lock = journal::try_lock(&state.root.join("device.lock"))?;
+                let client = client::BridgeClient::new(profile, &state, ca_cert)?;
+                return client.run(credentials.load()?);
+            }
+            Action::Service { action } => {
+                if matches!(action, service::Action::Install) {
+                    credentials.load()?;
+                }
+                service::execute(*action, &state, profile, ca_cert)?
+            }
+            Action::Unpair => {
+                let _lock = journal::try_lock(&state.root.join("device.lock"))?;
+                let saved = credentials.display()?;
+                if let Some(device) = saved["device_id"].as_str() {
+                    delivery::RelayJournal::open(&state, device)?.revoke(&state, device);
+                }
+                credentials.clear()?;
+                json!({"paired": false})
+            }
             Action::Status => json!({
+                "device": credentials.display()?,
+                "bridge_connected": tools::connected(&state.root),
                 "origin": state.context.origin,
                 "profile": state.context.profile,
                 "sessions": state.session_records()?.iter().map(|record| session_summary(&state, record)).collect::<Vec<_>>(),
@@ -177,7 +244,12 @@ impl BridgeCommand {
                 session_summary(&state, &state.recover_host(session_id)?.record)
             }
             Action::ClaudeResume { agent, thread } => {
-                return adapters::open_claude(&state.agent(agent)?, thread, &state.context);
+                return adapters::open_claude(
+                    &state.agent(agent)?,
+                    thread,
+                    &state.context,
+                    &state.root,
+                );
             }
             Action::Stop { session_id } => lifecycle(&state, session_id, false)?,
             Action::Disconnect { session_id } => lifecycle(&state, session_id, true)?,

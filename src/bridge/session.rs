@@ -30,6 +30,9 @@ use super::{
 };
 
 const MAX_CONTROL_FRAME: u64 = 2 * 1024 * 1024;
+// Website text has its own 32 KiB budget. The worker also receives bounded
+// references and an optional draft in the same local user message.
+const MAX_LOCAL_TURN: usize = 1024 * 1024;
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(45);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const OFFER_TTL: u64 = 600;
@@ -434,7 +437,7 @@ impl StateDir {
     }
 
     pub fn start(&self, agent: AgentConfig, binding: Binding) -> Result<SessionRecord> {
-        self.launch(agent, binding, None)
+        self.launch(agent, binding, None, None)
     }
 
     pub fn consume_offer(&self, offer_id: &str, binding: Option<Binding>) -> Result<SessionRecord> {
@@ -463,9 +466,54 @@ impl StateDir {
             Some(binding) => binding,
             None => local_binding(&agent)?,
         };
-        let record = self.launch(agent, binding, Some((offer.id, offer.source)))?;
+        let record = self.launch(agent, binding, Some((offer.id, offer.source)), None)?;
         fs::remove_file(path).map_err(|_| Error::local("Could not retire the local offer."))?;
         Ok(record)
+    }
+
+    pub fn resume(
+        &self,
+        agent: AgentConfig,
+        binding: Binding,
+        source: &SessionRecord,
+    ) -> Result<SessionRecord> {
+        if source.owner != Ownership::Managed
+            || source.agent.revision != agent.revision
+            || source.binding.agent_id != binding.agent_id
+            || source.binding.chat_id != binding.chat_id
+            || source.binding.device_id != binding.device_id
+        {
+            return Err(reconnect());
+        }
+        let native = source.source.as_ref().ok_or_else(reconnect)?;
+        if native.process.is_live()
+            || source
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.is_live())
+        {
+            return Err(reconnect());
+        }
+        self.launch(agent, binding, None, Some(native.thread_id.clone()))
+    }
+
+    pub fn offer_source_id(&self, offer: &Offer) -> Result<String> {
+        let _lock = journal::lock(&self.root.join("source-salt.lock"))?;
+        let path = self.root.join("source-salt.json");
+        let salt: String = match journal::read_optional(&path)? {
+            Some(salt) => salt,
+            None => {
+                let salt = journal::random_token::<32>()?;
+                journal::save(&path, &salt)?;
+                salt
+            }
+        };
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let digest = Sha256::digest(format!(
+            "{}:{}:{}",
+            salt, offer.agent_id, offer.source.source.thread_id
+        ));
+        Ok(URL_SAFE_NO_PAD.encode(&digest[..16]))
     }
 
     fn launch(
@@ -473,6 +521,7 @@ impl StateDir {
         agent: AgentConfig,
         binding: Binding,
         offer: Option<(String, adapters::AttachSpec)>,
+        resume_thread: Option<String>,
     ) -> Result<SessionRecord> {
         if binding.agent_id != agent.id || !self.agent_is_current(&agent) {
             return Err(Error::new(
@@ -505,6 +554,7 @@ impl StateDir {
             agent,
             attachment,
             offer_id,
+            resume_thread,
             stage: Stage::Starting,
             starting_worker: None,
             control: None,
@@ -896,7 +946,16 @@ fn run_worker(state: &StateDir, path: &Path, record: &mut SessionRecord) -> Resu
                     .and_then(Path::parent)
                     .expect("CLI configuration root")
                     .to_owned(),
-                model: None,
+                model: record.agent.model.clone(),
+                resume_thread: record.resume_thread.clone(),
+                tools: journal::read_optional::<serde_json::Value>(
+                    &state.root.join("device.json"),
+                )?
+                .filter(|identity| identity["id"] == record.binding.device_id)
+                .map(|_| super::tools::Scope {
+                    root: state.root.clone(),
+                    session: record.binding.session_id.clone(),
+                }),
                 terminal_ready: &mut |terminal| {
                     record.terminal = Some(terminal.clone());
                     record.save(path)
@@ -1218,7 +1277,7 @@ impl Worker {
                 require_id(&id)?;
                 require_id(&turn_id)?;
                 if text.trim().is_empty()
-                    || text.len() > 32 * 1024
+                    || text.len() > MAX_LOCAL_TURN
                     || record.stage != Stage::Ready
                     || self.closing
                 {
@@ -1838,6 +1897,7 @@ mod tests {
             mode: ProfileMode::Custom,
             harness: Harness::Codex,
             binary: PathBuf::from("/bin/sleep"),
+            model: None,
             codex_home: None,
             claude_home: None,
             claude_development_channel: false,
@@ -1853,6 +1913,7 @@ mod tests {
             agent,
             attachment: None,
             offer_id: None,
+            resume_thread: None,
             stage: Stage::Starting,
             starting_worker: None,
             control: None,
@@ -1989,6 +2050,7 @@ mod tests {
             socket: SocketIdentity::read(&endpoint).unwrap(),
             process: app_process,
             profile: None,
+            tools: None,
         };
         record.source = Some(source.clone());
         record.terminal = Some(terminal.clone());
@@ -2129,6 +2191,7 @@ mod tests {
                     socket: SocketIdentity::read(&socket).unwrap(),
                     process: ProcessIdentity::read(std::process::id()).unwrap(),
                     profile: None,
+                    tools: None,
                 },
                 terminal: None,
                 interrupt: true,
@@ -2280,6 +2343,7 @@ mod tests {
             socket: SocketIdentity::read(&socket).unwrap(),
             process: ProcessIdentity::read(std::process::id()).unwrap(),
             profile: None,
+            tools: None,
         };
         let (prior_link, prior) = test_adapter(source.clone());
         let (_next_link, next) = test_adapter(source.clone());

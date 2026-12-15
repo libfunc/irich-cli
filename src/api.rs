@@ -92,6 +92,21 @@ impl Error {
         self.body["message"].as_str().unwrap_or("Request failed.")
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn code(&self) -> &str {
+        self.body["code"].as_str().unwrap_or("outcome_unknown")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn is_transient_bridge(&self) -> bool {
+        self.body["code"] == "bridge_transport"
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn is_bridge_revoked(&self) -> bool {
+        self.body["code"] == "device_revoked"
+    }
+
     pub fn print(&self, json: bool) {
         if json {
             eprintln!("{}", self.body);

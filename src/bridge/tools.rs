@@ -1,0 +1,919 @@
+//! Scope local harness calls to a verified source and the current relay grant.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use super::{
+    adapters,
+    client::{Address, BridgeClient, Connection, Frame, RPC_LIMIT, RelayBinding},
+    config::{Harness, ProfileMode},
+    delivery::{RelayJournal, addressed},
+    journal::{self, Stage},
+    pair::DeviceIdentity,
+    terminal::{ProcessIdentity, SocketIdentity},
+    transfer::{OutputRef, OutputRegistry, Permit, TurnKey},
+};
+use crate::api::{Error, Result};
+
+const MANIFEST: &str = "tools.json";
+const TIMEOUT: Duration = Duration::from_secs(120);
+const LOCAL_LIMIT: u64 = RPC_LIMIT as u64;
+const LOCAL_TOOLS: &[&str] = &["irich_list", "irich_call", "irich_tab", "irich_file"];
+
+#[derive(Serialize, Deserialize)]
+struct Endpoint {
+    socket: SocketIdentity,
+    process: ProcessIdentity,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Scope {
+    pub root: PathBuf,
+    pub session: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "adapter", rename_all = "snake_case")]
+pub(super) enum Proof {
+    Codex {
+        session: String,
+        thread: String,
+        native_turn: String,
+    },
+    Claude {
+        thread: String,
+        command: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    proof: Proof,
+    name: String,
+    arguments: Value,
+}
+
+pub(super) fn definitions() -> Vec<Value> {
+    [
+        ("irich_list", "List the available tools for this connected i.rich dialogue.",
+            json!({"type":"object","properties":{},"required":[],"additionalProperties":false})),
+        ("irich_call", "Call a tool returned by irich_list.",
+            json!({"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name","arguments"],"additionalProperties":false})),
+        ("irich_tab", "Inspect and operate the selected shared tab. Requires a website turn.",
+            json!({"type":"object","properties":{"type":{"enum":["snapshot","query","act"]},"payload":{"type":"object"}},"required":["type"],"additionalProperties":false})),
+        ("irich_file", "Download an authorized Research export, or allocate, register and upload a calculation output. Register using the allocation ID. Upload requires the owner to request it from the website.",
+            json!({"type":"object","properties":{"type":{"enum":["download","allocate","register","upload"]},"selection":{"type":"object"},"format":{"enum":["csv","jsonl","parquet"]},"allocation_id":{"type":"string"},"result_id":{"type":"string"},"title":{"type":"string"},"target":{"type":"object"},"expected_revision":{"type":"integer"},"mode":{"enum":["create","replace","append","upsert"]},"schema":{"type":"object"}},"required":["type"],"additionalProperties":false})),
+    ].into_iter().map(|(name, description, input)| json!({"name":name,"description":description,"inputSchema":input})).collect()
+}
+
+pub(super) fn invoke(root: &Path, proof: Proof, name: &str, arguments: Value) -> Result<Value> {
+    if !LOCAL_TOOLS.contains(&name) {
+        return Err(unavailable());
+    }
+    let endpoint: Endpoint =
+        journal::read_optional(&root.join(MANIFEST))?.ok_or_else(unavailable)?;
+    let (mut stream, _) = endpoint.socket.connect(Some(&endpoint.process))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|_| unavailable())?;
+    stream
+        .set_read_timeout(Some(TIMEOUT + Duration::from_secs(5)))
+        .map_err(|_| unavailable())?;
+    send(
+        &mut stream,
+        &Request {
+            proof,
+            name: name.to_owned(),
+            arguments,
+        },
+    )?;
+    read(&mut BufReader::new(stream)).map_err(|_| unavailable())
+}
+
+pub(super) fn tool_error(code: &str) -> Value {
+    json!({"error":{"code":code,"message": match code {
+        "outcome_unknown" => "The operation did not return a receipt. Check its outcome before repeating it.",
+        "tab_unavailable" => "No selected tab is available to this turn.",
+        "stale_control" => "The selected tab changed before the operation completed.",
+        "grant_changed" => "The connection grant changed.",
+        "output_unavailable" => "The selected calculation output or upload authorization is unavailable.",
+        _ => "Continue in the original terminal or reconnect the selected dialogue.",
+    }}})
+}
+
+#[derive(Deserialize, Serialize)]
+struct TurnIntent {
+    turn: String,
+    upload: bool,
+}
+
+pub(super) fn record_turn(root: &Path, session: &str, turn: &str, upload: bool) -> Result<()> {
+    if !journal::valid_id(session) || !journal::valid_id(turn) {
+        return Err(unavailable());
+    }
+    let dir = root.join("intent");
+    journal::private_dir(&dir)?;
+    journal::save(
+        &dir.join(session),
+        &TurnIntent {
+            turn: turn.to_owned(),
+            upload,
+        },
+    )
+}
+
+struct Waiting {
+    address: Address,
+    turn: Option<String>,
+    expires: Instant,
+    stream: UnixStream,
+    frame_id: String,
+    response: Response,
+}
+
+enum Response {
+    Catalog,
+    Tool {
+        name: String,
+    },
+    Tab {
+        id: String,
+        route_generation: String,
+    },
+    Upload {
+        output: OutputRef,
+        file: fs::File,
+    },
+    Download {
+        workspace: PathBuf,
+        export: Option<Value>,
+    },
+}
+
+#[derive(Clone, Deserialize)]
+struct Tab {
+    tab_id: String,
+    route_generation: String,
+}
+
+pub(super) struct BridgeTools {
+    listener: UnixListener,
+    _runtime: tempfile::TempDir,
+    manifest: PathBuf,
+    state: super::config::StateDir,
+    outputs: OutputRegistry,
+    waiting: BTreeMap<String, Waiting>,
+    catalogs: BTreeMap<String, (Address, BTreeSet<String>)>,
+    tabs: BTreeMap<String, (Address, Tab)>,
+    transfers: Vec<(Address, Option<String>, Arc<AtomicBool>)>,
+    secret: String,
+    client: reqwest::blocking::Client,
+    target: url::Url,
+}
+
+impl BridgeTools {
+    pub fn new(client: &BridgeClient<'_>, device: &DeviceIdentity) -> Result<Self> {
+        let runtime = adapters::runtime_dir()?;
+        let path = runtime.path().join("tools.sock");
+        let listener = UnixListener::bind(&path).map_err(|_| unavailable())?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|_| unavailable())?;
+        listener.set_nonblocking(true).map_err(|_| unavailable())?;
+        let manifest = client.state.root.join(MANIFEST);
+        let outputs = OutputRegistry::open(&client.state.root)?;
+        journal::save(
+            &manifest,
+            &Endpoint {
+                socket: SocketIdentity::read(&path)?,
+                process: ProcessIdentity::read(std::process::id())?,
+            },
+        )?;
+        Ok(Self {
+            listener,
+            _runtime: runtime,
+            manifest,
+            state: client.state.clone(),
+            outputs,
+            waiting: BTreeMap::new(),
+            catalogs: BTreeMap::new(),
+            tabs: BTreeMap::new(),
+            transfers: Vec::new(),
+            secret: device.secret.clone(),
+            client: client.http.clone(),
+            target: client.profile.endpoint(&["api", "connected", "transfers"]),
+        })
+    }
+
+    pub fn set_bindings(&mut self, bindings: &[RelayBinding]) {
+        let valid = |address: &Address| bindings.iter().any(|binding| binding.address == *address);
+        self.catalogs.retain(|_, (address, _)| valid(address));
+        self.tabs.retain(|_, (address, _)| valid(address));
+        self.waiting.retain(|_, wait| {
+            let active = bindings
+                .iter()
+                .any(|b| b.address == wait.address && b.turn_id == wait.turn);
+            if !active {
+                let _ = send(&mut wait.stream, &tool_error("grant_changed"));
+            }
+            active
+        });
+        self.transfers.retain(|(address, turn, active)| {
+            let retained = active.load(Ordering::Acquire)
+                && bindings
+                    .iter()
+                    .any(|b| b.address == *address && b.turn_id == *turn);
+            if !retained {
+                active.store(false, Ordering::Release);
+            }
+            retained
+        });
+    }
+
+    pub fn poll(
+        &mut self,
+        socket: &mut Connection,
+        journal: &RelayJournal,
+        bindings: &[RelayBinding],
+    ) -> Result<()> {
+        self.waiting.retain(|_, wait| {
+            let timely = Instant::now() < wait.expires;
+            if !timely {
+                let _ = send(&mut wait.stream, &tool_error("outcome_unknown"));
+            }
+            timely
+        });
+        let Ok((mut stream, _)) = self.listener.accept() else {
+            return Ok(());
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .map_err(|_| unavailable())?;
+        stream
+            .set_write_timeout(Some(Duration::from_millis(300)))
+            .map_err(|_| unavailable())?;
+        if self.waiting.len() >= 32 {
+            let _ = send(&mut stream, &tool_error("outcome_unknown"));
+            return Ok(());
+        }
+        let request = ProcessIdentity::peer(&stream).and_then(|peer| {
+            let request: Request = read(&mut BufReader::new(&mut stream))?;
+            let (binding, record) =
+                journal.tool_scope(&self.state, bindings, &peer, &request.proof)?;
+            self.plan(binding, &record, request)
+        });
+        match request {
+            Ok(Plan::Immediate(value)) => {
+                let _ = send(&mut stream, &value);
+            }
+            Ok(Plan::Relay { frame, response }) => {
+                let key = frame
+                    .request_id
+                    .clone()
+                    .expect("RPC requests have a correlation ID");
+                socket.send(&frame)?;
+                self.waiting.insert(
+                    key,
+                    Waiting {
+                        address: frame.address.expect("RPC requests have an address"),
+                        turn: frame.turn_id,
+                        stream,
+                        expires: Instant::now() + TIMEOUT,
+                        frame_id: frame.id,
+                        response,
+                    },
+                );
+            }
+            Err(error) => {
+                let _ = send(&mut stream, &tool_error(error.code()));
+            }
+        }
+        Ok(())
+    }
+
+    fn plan(
+        &mut self,
+        binding: &RelayBinding,
+        record: &super::journal::SessionRecord,
+        request: Request,
+    ) -> Result<Plan> {
+        let key = &binding.address.session_id;
+        if !request.arguments.is_object() {
+            return Err(unavailable());
+        }
+        match request.name.as_str() {
+            "irich_list" => rpc(binding, "tool_list", json!({}), Response::Catalog),
+            "irich_call" => {
+                let name = request.arguments["name"].as_str().ok_or_else(unavailable)?;
+                let allowed = self.catalogs.get(key).is_some_and(|(address, names)| {
+                    address == &binding.address && names.contains(name)
+                });
+                if !allowed || !request.arguments["arguments"].is_object() {
+                    return Err(unavailable());
+                }
+                let tool = Response::Tool {
+                    name: name.to_owned(),
+                };
+                rpc(binding, "tool_call", request.arguments, tool)
+            }
+            "irich_tab" => {
+                let tab = self
+                    .tabs
+                    .get(key)
+                    .filter(|(address, _)| address == &binding.address)
+                    .map(|(_, tab)| tab)
+                    .filter(|_| binding.turn_id.is_some())
+                    .ok_or_else(tab_unavailable)?;
+                let kind = request.arguments["type"]
+                    .as_str()
+                    .filter(|kind| matches!(*kind, "snapshot" | "query" | "act"))
+                    .ok_or_else(unavailable)?;
+                let mut payload = json!({"type":kind,"tab_id":tab.tab_id,"route_generation":tab.route_generation});
+                if let Some(value) = request.arguments.get("payload") {
+                    payload["payload"] = value.clone();
+                }
+                rpc(
+                    binding,
+                    "tab_request",
+                    payload,
+                    Response::Tab {
+                        id: tab.tab_id.clone(),
+                        route_generation: tab.route_generation.clone(),
+                    },
+                )
+            }
+            "irich_file" => self.file(binding, record, &request.arguments),
+            _ => Err(unavailable()),
+        }
+    }
+
+    fn file(
+        &mut self,
+        binding: &RelayBinding,
+        record: &super::journal::SessionRecord,
+        args: &Value,
+    ) -> Result<Plan> {
+        let turn = binding.turn_id.clone().ok_or_else(unavailable)?;
+        let turn = TurnKey {
+            chat: binding.address.chat_id.clone(),
+            session: binding.address.session_id.clone(),
+            generation: binding.address.generation.clone(),
+            revision: binding.address.revision.clone(),
+            turn,
+        };
+        if record.agent.mode == ProfileMode::IrichOnly {
+            return Err(unavailable());
+        }
+        let workspace = &record.agent.workspace;
+        match args["type"].as_str() {
+            Some("allocate") => Ok(Plan::Immediate(self.outputs.allocate(
+                &turn,
+                workspace,
+                args["format"].as_str().ok_or_else(unavailable)?,
+            )?)),
+            Some("register") => {
+                let id = args["allocation_id"].as_str().ok_or_else(unavailable)?;
+                let manifest = self.outputs.register_allocated(&turn, id)?;
+                Ok(Plan::Immediate(manifest.metadata()))
+            }
+            Some("download")
+                if binding
+                    .permissions
+                    .iter()
+                    .any(|name| name == "research.export") =>
+            {
+                if !args["selection"].is_object() {
+                    return Err(unavailable());
+                }
+                let selection = &args["selection"];
+                let reference = &selection["reference"];
+                let export = (selection["kind"] == "dataset"
+                    && reference["kind"] == "dataset"
+                    && reference["version"]["version"]
+                        .as_u64()
+                        .is_some_and(|version| version > 0)
+                    && selection["columns"]
+                        .as_array()
+                        .is_some_and(|cols| !cols.is_empty()))
+                .then(|| json!({"reference":reference,"columns":selection["columns"]}));
+                rpc(
+                    binding,
+                    "transfer_request",
+                    json!({"direction":"download","selection":selection}),
+                    Response::Download {
+                        workspace: workspace.clone(),
+                        export,
+                    },
+                )
+            }
+            Some("upload")
+                if ["datasets.read", "datasets.write"]
+                    .iter()
+                    .all(|need| binding.permissions.iter().any(|actual| actual == need)) =>
+            {
+                let intent: Option<TurnIntent> =
+                    journal::read_optional(&self.state.root.join("intent").join(&turn.session))?;
+                let consent =
+                    intent.is_some_and(|intent| intent.turn == turn.turn && intent.upload);
+                let title = args["title"]
+                    .as_str()
+                    .filter(|title| {
+                        !title.trim().is_empty()
+                            && title.len() <= 128
+                            && !title.chars().any(char::is_control)
+                    })
+                    .ok_or_else(unavailable)?;
+                let (output, file) =
+                    self.outputs
+                        .authorize_upload(&turn, consent, args["result_id"].as_str())?;
+                let mut payload = output.metadata();
+                if let Some(exports) = self.outputs.provenance_for(&output) {
+                    payload["provenance"] = json!({"source":"Local calculation","exports":exports});
+                }
+                payload["direction"] = json!("upload");
+                payload["title"] = json!(title);
+                payload["expected_revision"] =
+                    args.get("expected_revision").cloned().unwrap_or(json!(0));
+                payload["mode"] = args.get("mode").cloned().unwrap_or(json!("create"));
+                for field in ["target", "schema"] {
+                    if let Some(value) = args.get(field) {
+                        payload[field] = value.clone();
+                    }
+                }
+                rpc(
+                    binding,
+                    "transfer_request",
+                    payload,
+                    Response::Upload { output, file },
+                )
+            }
+            _ => Err(unavailable()),
+        }
+    }
+
+    pub fn receive(&mut self, frame: Frame, bindings: &[RelayBinding]) {
+        let Some(address) = frame.address.as_ref() else {
+            return;
+        };
+        let Some(binding) = bindings.iter().find(|binding| binding.address == *address) else {
+            return;
+        };
+        if matches!(
+            frame.kind.as_str(),
+            "tab_binding" | "tab_route" | "tab_unbind"
+        ) {
+            self.tab(&frame, address);
+            return;
+        }
+        let Some(id) = &frame.request_id else { return };
+        let Some(wait) = self.waiting.get(id) else {
+            return;
+        };
+        if wait.address != *address || wait.turn != frame.turn_id || wait.turn != binding.turn_id {
+            return;
+        }
+        let expected = match &wait.response {
+            Response::Catalog => "tool_catalog",
+            Response::Tool { .. } => "tool_result",
+            Response::Tab { .. } => "tab_reply",
+            Response::Upload { .. } | Response::Download { .. } => "transfer_permit",
+        };
+        if frame.kind != expected && (frame.kind != "error" || frame.id != wait.frame_id) {
+            return;
+        }
+        let wait = self.waiting.remove(id).expect("verified RPC");
+        if frame.kind == "error" {
+            let mut stream = wait.stream;
+            let code = frame.payload["code"].as_str().unwrap_or("outcome_unknown");
+            let _ = send(&mut stream, &tool_error(code));
+            return;
+        }
+        self.deliver(wait, frame);
+    }
+
+    fn deliver(&mut self, wait: Waiting, frame: Frame) {
+        let mut stream = wait.stream;
+        match wait.response {
+            Response::Catalog => {
+                let Some(tools) = frame.payload["tools"].as_array() else {
+                    let _ = send(&mut stream, &tool_error("outcome_unknown"));
+                    return;
+                };
+                let names = tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name.len() <= 128
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                self.catalogs
+                    .insert(wait.address.session_id.clone(), (wait.address, names));
+                let _ = send(&mut stream, &frame.payload);
+            }
+            Response::Tool { name } => {
+                if let Some(turn) = &wait.turn {
+                    let result = &frame.payload["result"];
+                    let _ = match name.as_str() {
+                        "create_board" | "update_board" | "fork_board" => remember_link(
+                            &self.state.root,
+                            &wait.address,
+                            turn,
+                            "board",
+                            &result["board_id"],
+                            &result["version"],
+                        ),
+                        "create_list" | "update_list" | "fork_list" => remember_link(
+                            &self.state.root,
+                            &wait.address,
+                            turn,
+                            "list",
+                            &result["list_id"],
+                            &result["version"],
+                        ),
+                        _ => Ok(()),
+                    };
+                }
+                let _ = send(&mut stream, &frame.payload);
+            }
+            Response::Tab {
+                id,
+                route_generation,
+            } => {
+                let active =
+                    self.tabs
+                        .get(&wait.address.session_id)
+                        .is_some_and(|(address, tab)| {
+                            address == &wait.address
+                                && tab.tab_id == id
+                                && tab.route_generation == route_generation
+                        });
+                if active
+                    && frame.payload["tab_id"] == id
+                    && frame.payload["route_generation"] == route_generation
+                {
+                    let _ = send(&mut stream, &frame.payload);
+                } else {
+                    let _ = send(&mut stream, &tool_error("tab_unavailable"));
+                }
+            }
+            transfer => {
+                let Ok(permit) = frame.data::<Permit>() else {
+                    let _ = send(&mut stream, &tool_error("outcome_unknown"));
+                    return;
+                };
+                let active = Arc::new(AtomicBool::new(true));
+                self.transfers
+                    .retain(|(_, _, permit)| permit.load(Ordering::Acquire));
+                self.transfers
+                    .push((wait.address.clone(), wait.turn.clone(), active.clone()));
+                let http = self.client.clone();
+                let target = self.target.clone();
+                let secret = self.secret.clone();
+                let root = self.state.root.clone();
+                let scope = wait.address.clone();
+                let turn = wait.turn.clone();
+                thread::spawn(move || {
+                    if !active.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let result = match transfer {
+                        Response::Upload { output, file } => permit
+                            .upload(&http, target, &secret, output, file)
+                            .inspect(|value| {
+                                if active.load(Ordering::Acquire)
+                                    && let Some(turn) = &turn
+                                {
+                                    let _ = remember_link(
+                                        &root,
+                                        &scope,
+                                        turn,
+                                        "dataset",
+                                        &value["dataset"]["id"],
+                                        &value["dataset"]["version"],
+                                    );
+                                }
+                            }),
+                        Response::Download { workspace, export } => permit
+                            .download(&http, target, &secret, &workspace)
+                            .inspect(|_| {
+                                if active.load(Ordering::Acquire)
+                                    && let Some(turn) = &turn
+                                    && let Some(export) = export
+                                {
+                                    let _ = remember_export(&root, &scope.session_id, turn, export);
+                                }
+                            }),
+                        _ => unreachable!(),
+                    };
+                    let value = if active.swap(false, Ordering::AcqRel) {
+                        result.unwrap_or_else(|error| tool_error(error.code()))
+                    } else {
+                        tool_error("grant_changed")
+                    };
+                    let _ = send(&mut stream, &value);
+                });
+            }
+        }
+    }
+
+    fn tab(&mut self, frame: &Frame, address: &Address) {
+        if frame.kind == "tab_binding" {
+            if let Ok(tab) = frame.data::<Tab>() {
+                self.tabs
+                    .insert(address.session_id.clone(), (address.clone(), tab));
+            }
+        } else if let Some((recorded, tab)) = self.tabs.get_mut(&address.session_id)
+            && recorded == address
+            && frame.payload["tab_id"] == tab.tab_id
+        {
+            if frame.kind == "tab_unbind" {
+                self.tabs.remove(&address.session_id);
+            } else if let Some(route) = frame.payload["route_generation"].as_str() {
+                tab.route_generation = route.to_owned();
+            }
+        }
+        let active = self.tabs.get(&address.session_id);
+        self.waiting.retain(|_, waiting| {
+            if waiting.address != *address {
+                return true;
+            }
+            let Response::Tab {
+                id,
+                route_generation,
+            } = &waiting.response
+            else {
+                return true;
+            };
+            if active.is_some_and(|(_, tab)| {
+                tab.tab_id == *id && tab.route_generation == *route_generation
+            }) {
+                return true;
+            }
+            let _ = send(
+                &mut waiting.stream,
+                &tool_error(if active.is_some() {
+                    "stale_control"
+                } else {
+                    "tab_unavailable"
+                }),
+            );
+            false
+        });
+    }
+}
+
+impl Drop for BridgeTools {
+    fn drop(&mut self) {
+        for (_, _, active) in &self.transfers {
+            active.store(false, Ordering::Release);
+        }
+        let _ = fs::remove_file(&self.manifest);
+    }
+}
+
+enum Plan {
+    Immediate(Value),
+    Relay {
+        frame: Box<Frame>,
+        response: Response,
+    },
+}
+
+fn rpc(binding: &RelayBinding, kind: &str, payload: Value, response: Response) -> Result<Plan> {
+    let request_id = journal::random_id()?;
+    let frame = addressed(
+        &binding.address,
+        binding.turn_id.as_deref(),
+        Some(&request_id),
+        kind,
+        payload,
+    )?;
+    Ok(Plan::Relay {
+        frame: Box::new(frame),
+        response,
+    })
+}
+
+fn read<T: DeserializeOwned>(reader: &mut impl BufRead) -> Result<T> {
+    let mut bytes = Vec::new();
+    reader
+        .take(LOCAL_LIMIT + 1)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|_| unavailable())?;
+    if bytes.len() as u64 > LOCAL_LIMIT || bytes.last() != Some(&b'\n') {
+        return Err(unavailable());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| unavailable())
+}
+
+fn send(writer: &mut impl Write, frame: &impl Serialize) -> Result<()> {
+    let mut bytes = serde_json::to_vec(frame).map_err(|_| unavailable())?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > LOCAL_LIMIT {
+        return Err(unavailable());
+    }
+    writer.write_all(&bytes).map_err(|_| unavailable())
+}
+
+pub(super) fn connected(root: &Path) -> bool {
+    journal::read_optional::<Endpoint>(&root.join(MANIFEST))
+        .ok()
+        .flatten()
+        .is_some_and(|endpoint| endpoint.process.is_live())
+}
+
+pub(super) fn unavailable() -> Error {
+    Error::new(
+        6,
+        "source_unavailable",
+        "The selected local conversation is unavailable.",
+    )
+}
+
+fn tab_unavailable() -> Error {
+    Error::new(
+        6,
+        "tab_unavailable",
+        "No selected tab is available to this turn.",
+    )
+}
+
+impl RelayJournal {
+    fn tool_scope<'a>(
+        &self,
+        state: &super::config::StateDir,
+        bindings: &'a [RelayBinding],
+        peer: &ProcessIdentity,
+        proof: &Proof,
+    ) -> Result<(&'a RelayBinding, super::journal::SessionRecord)> {
+        for binding in bindings {
+            let Some(record) = self.scoped_record(state, binding) else {
+                continue;
+            };
+            if binding
+                .turn_id
+                .as_deref()
+                .is_some_and(|turn| !self.current_turn_revision(turn, &binding.address))
+            {
+                continue;
+            }
+            if record.stage != Stage::Ready || !state.agent_is_current(&record.agent) {
+                continue;
+            }
+            let Some(source) = &record.source else {
+                continue;
+            };
+            if !source.process.is_live() {
+                continue;
+            }
+            let pending = record
+                .pending
+                .as_ref()
+                .filter(|pending| pending.stage != super::journal::CommandStage::OutcomeUnknown);
+            let valid = match proof {
+                Proof::Codex {
+                    session,
+                    thread,
+                    native_turn,
+                } if record.agent.harness == Harness::Codex => {
+                    session == &binding.address.session_id
+                        && thread == &source.thread_id
+                        && record
+                            .control
+                            .as_ref()
+                            .is_some_and(|control| &control.process == peer)
+                        && match (pending, &binding.turn_id) {
+                            (Some(pending), Some(turn)) => {
+                                &pending.turn_id == turn
+                                    && pending.harness_turn_id.as_ref() == Some(native_turn)
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        }
+                }
+                Proof::Claude { thread, command }
+                    if record.agent.harness == Harness::ClaudeCode =>
+                {
+                    thread == &source.thread_id
+                        && &source.process == peer
+                        && match (command, pending, &binding.turn_id) {
+                            (Some(command), Some(active), Some(turn)) => {
+                                &active.id == command && &active.turn_id == turn
+                            }
+                            (None, None, None) => true,
+                            _ => false,
+                        }
+                }
+                _ => false,
+            };
+            if valid {
+                return Ok((binding, record));
+            }
+        }
+        Err(unavailable())
+    }
+}
+
+fn append_metadata(
+    root: &Path,
+    directory: &str,
+    session: &str,
+    turn: &str,
+    value: Value,
+) -> Result<()> {
+    if !journal::valid_id(session) || !journal::valid_id(turn) {
+        return Err(unavailable());
+    }
+    let dir = root.join(directory);
+    journal::private_dir(&dir)?;
+    let _lock = journal::lock(&dir.join("write.lock"))?;
+    let path = dir.join(super::delivery::command_key(session, turn));
+    let mut entries: Vec<Value> = journal::read_optional(&path)?.unwrap_or_default();
+    if entries.len() < 16 && !entries.contains(&value) {
+        entries.push(value);
+        journal::save(&path, &entries)?;
+    }
+    Ok(())
+}
+
+fn remember_export(root: &Path, session: &str, turn: &str, export: Value) -> Result<()> {
+    append_metadata(root, "export-evidence", session, turn, export)
+}
+
+fn remember_link(
+    root: &Path,
+    address: &Address,
+    turn: &str,
+    kind: &str,
+    id: &Value,
+    version: &Value,
+) -> Result<()> {
+    let id = id
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .ok_or_else(unavailable)?;
+    let (prefix, title) = match kind {
+        "board" => ("/b/", "Board"),
+        "list" => ("/l/", "List"),
+        "dataset" => ("/research/d/", "Dataset"),
+        _ => return Err(unavailable()),
+    };
+    let mut href = format!("{prefix}{id}");
+    if let Some(version) = version
+        .as_u64()
+        .filter(|version| *version > 0 && u32::try_from(*version).is_ok())
+    {
+        href.push_str(&format!("?v={version}"));
+    }
+    append_metadata(
+        root,
+        "turn-links",
+        &address.session_id,
+        turn,
+        json!({
+            "address":address,"link":{"kind":kind,"title":title,"href":href}
+        }),
+    )
+}
+
+pub(super) fn result_links(root: &Path, address: &Address, turn: &str) -> Result<Vec<Value>> {
+    if !journal::valid_id(turn) {
+        return Err(unavailable());
+    }
+    let entries: Vec<Value> = journal::read_optional(
+        &root
+            .join("turn-links")
+            .join(super::delivery::command_key(&address.session_id, turn)),
+    )?
+    .unwrap_or_default();
+    let expected = serde_json::to_value(address).map_err(|_| unavailable())?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| entry["address"] == expected)
+        .map(|entry| entry["link"].clone())
+        .collect())
+}

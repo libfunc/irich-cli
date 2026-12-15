@@ -63,6 +63,17 @@ impl Adapter for Claude {
             Ok(Selection::Approved(_)) => "The selected channel plugin is checked for native approval at interactive startup.".into(),
             Err(error) => error.message().to_owned(),
         });
+        if result.login == Some(true)
+            && result.terminal
+            && require_profile(cfg).is_ok()
+            && selection(cfg).is_ok()
+        {
+            result.new = true;
+            result.attach_live = cfg.mode == ProfileMode::Custom;
+            result.resume_same = cfg.mode == ProfileMode::Custom;
+            result.correlate_turns = true;
+            result.profiles.push(cfg.mode);
+        }
         result.issues.push(
             "Claude Code approvals and interrupt are available in the local terminal.".into(),
         );
@@ -81,14 +92,22 @@ impl Adapter for Claude {
     }
 
     fn start(&self, spec: LaunchSpec<'_>) -> Result<LiveSession> {
-        let id = uuid()?;
+        let resumed = spec.resume_thread.is_some();
+        let id = match spec.resume_thread.as_ref() {
+            Some(id) => {
+                validate_id(id)?;
+                id.clone()
+            }
+            None => uuid()?,
+        };
         let command = prepare(
             &spec.agent,
             &spec.runtime_dir,
             &spec.private_state,
             &id,
-            false,
+            resumed,
             spec.model.as_deref(),
+            spec.tools.as_ref().map(|scope| scope.root.as_path()),
         )?;
         let (terminal, mut child) =
             TerminalTarget::start(&spec.runtime_dir, "irich-claude", &command)?;
@@ -223,6 +242,7 @@ impl Endpoint {
                 socket,
                 process,
                 profile: None,
+                tools: None,
             },
             cfg: channel,
         })
@@ -408,6 +428,7 @@ fn prepare(
     thread: &str,
     resumed: bool,
     model: Option<&str>,
+    tool_root: Option<&Path>,
 ) -> Result<Command> {
     if version(cfg)? != channel::HARNESS_VERSION {
         return Err(channel::unavailable());
@@ -469,6 +490,7 @@ fn prepare(
             server_name: selection.server_name(),
             resumed,
             workspace_scope,
+            tool_root: tool_root.map(Path::to_owned),
         },
     )?;
     command
@@ -559,6 +581,7 @@ pub(super) fn open_interactive(
     cfg: &AgentConfig,
     resume: &str,
     context: &journal::JournalContext,
+    root: &Path,
 ) -> Result<()> {
     if cfg.harness != Harness::ClaudeCode
         || !io::stdin().is_terminal()
@@ -575,7 +598,15 @@ pub(super) fn open_interactive(
         ));
     }
     let runtime = super::runtime_dir()?;
-    let mut command = prepare(cfg, runtime.path(), runtime.path(), resume, true, None)?;
+    let mut command = prepare(
+        cfg,
+        runtime.path(),
+        runtime.path(),
+        resume,
+        true,
+        None,
+        Some(root),
+    )?;
     let socket = runtime.path().join(channel::SOCKET);
     // Print the actual locator before transferring this terminal to Claude.
     // Sharing still verifies the live session and its admitted channel.

@@ -31,6 +31,27 @@ const APP_SERVER_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
 // Before the start receipt we can hold the deltas and the final copy together.
 const EARLY_EVENTS_LIMIT: usize = 3 * RECEIPT_LIMIT;
 const WORKSPACE_PROFILE: &str = "irich_workspace";
+const ONLY_VERSION: &str = "0.177.4";
+const ONLY_MODEL: &str = "gpt-5.4";
+const ONLY_FEATURES: &[&str] = &[
+    "shell_tool",
+    "apps",
+    "hooks",
+    "view_image",
+    "image_generation",
+    "goals",
+    "multi_agent_v2",
+    "tool_suggest",
+    "plugins",
+    "remote_plugin",
+    "auth_elicitation",
+    "computer_use",
+    "request_permissions",
+    "request_permissions_tool",
+    "memory_tool",
+    "search_tool",
+];
+use crate::bridge::tools;
 
 pub(super) struct Codex;
 
@@ -47,16 +68,11 @@ impl Adapter for Codex {
                 .issues
                 .push("GNU Screen is required for detached terminals.".into());
         }
-        if cfg.mode == ProfileMode::IrichOnly {
-            capabilities
-                .issues
-                .push("The exclusive i.rich tool inventory has not been verified.".into());
-        }
         let tmp = temp_dir()?;
         let policy = match Policy::new(cfg, &[tmp.path()]) {
             Ok(policy) => policy,
-            Err(_) => {
-                capabilities.issues.push("Workspace requires a private --codex-home separate from the workspace and the default Codex profile.".into());
+            Err(error) => {
+                capabilities.issues.push(error.message().to_owned());
                 return Ok(capabilities);
             }
         };
@@ -93,6 +109,19 @@ impl Adapter for Codex {
                     .push("The Workspace filesystem probe failed.".into());
             }
         }
+        let policy_ready = match cfg.mode {
+            ProfileMode::Workspace => policy.verify_workspace(cfg, tmp.path()).is_ok(),
+            ProfileMode::Custom => true,
+            ProfileMode::IrichOnly => policy.verify_only(&mut server.rpc, tmp.path()).is_ok(),
+        };
+        if terminal && capabilities.login == Some(true) && policy_ready {
+            capabilities.new = true;
+            capabilities.correlate_turns = true;
+            capabilities.resume_same = true;
+            capabilities.interrupt = true;
+            capabilities.approvals = cfg.mode == ProfileMode::Custom;
+            capabilities.profiles.push(cfg.mode);
+        }
         capabilities.issues.push(
             "Terminal launch, turn correlation, interrupt, and tool readiness are reported per live session.".into(),
         );
@@ -121,15 +150,16 @@ impl Adapter for Codex {
                 socket,
                 process,
                 profile: None,
+                tools: None,
             },
         })
     }
 
     fn start(&self, spec: LaunchSpec<'_>) -> Result<LiveSession> {
         let cfg = &spec.agent;
-        if cfg.mode == ProfileMode::IrichOnly {
+        if cfg.mode == ProfileMode::IrichOnly && spec.tools.is_none() {
             return Err(profile_error(
-                "The exclusive i.rich tool inventory has not been verified.",
+                "The exclusive i.rich profile requires a paired device session.",
             ));
         }
         let policy = Policy::new(cfg, &[&spec.private_state, &spec.runtime_dir])?;
@@ -138,24 +168,96 @@ impl Adapter for Codex {
         if !server.rpc.logged_in()? {
             return Err(login_required());
         }
+        let cwd = if cfg.mode == ProfileMode::IrichOnly {
+            &spec.runtime_dir
+        } else {
+            &cfg.workspace
+        };
         let mut params = json!({
-            "cwd": cfg.workspace,
+            "cwd": cwd,
             "ephemeral": false,
             "historyMode": "paginated",
             "serviceName": "irich_bridge",
         });
-        if let Some(model) = spec.model {
+        if let Some(model) = &spec.model {
             params["model"] = json!(model);
+            params["allowProviderModelFallback"] = json!(false);
         }
         if cfg.mode == ProfileMode::Workspace {
             params["permissions"] = json!(WORKSPACE_PROFILE);
             params["approvalPolicy"] = json!("never");
         }
-        let result = server.rpc.request("thread/start", params)?;
+        if cfg.mode == ProfileMode::IrichOnly {
+            policy.verify_only(&mut server.rpc, cwd)?;
+            params["model"] = json!(ONLY_MODEL);
+            params["modelProvider"] = json!("openai");
+            params["allowProviderModelFallback"] = json!(false);
+            params["sandbox"] = json!("read-only");
+            params["approvalPolicy"] = json!("never");
+            params["useSearchMcp"] = json!(false);
+        }
+        let method = if let Some(thread) = &spec.resume_thread {
+            validate_thread(thread)?;
+            params["threadId"] = json!(thread);
+            params["excludeTurns"] = json!(true);
+            let params = params.as_object_mut().expect("params object");
+            for key in [
+                "ephemeral",
+                "historyMode",
+                "serviceName",
+                "allowProviderModelFallback",
+            ] {
+                params.remove(key);
+            }
+            "thread/resume"
+        } else {
+            if spec.tools.is_some() {
+                let definitions = tools::definitions()
+                    .into_iter()
+                    .filter(|tool| {
+                        cfg.mode != ProfileMode::IrichOnly || tool["name"] != "irich_file"
+                    })
+                    .map(|mut tool| {
+                        tool["type"] = json!("function");
+                        tool
+                    })
+                    .collect::<Vec<_>>();
+                params["dynamicTools"] = json!(definitions);
+            }
+            "thread/start"
+        };
+        let result = server.rpc.request(method, params)?;
         let thread_id = read_thread_id(&result)?.to_owned();
+        if spec
+            .resume_thread
+            .as_ref()
+            .is_some_and(|requested| requested != &thread_id)
+        {
+            return Err(wrong_thread());
+        }
         let profile = policy.effective_profile(cfg, &result, false)?;
+        if cfg.mode == ProfileMode::IrichOnly
+            && result["cwd"]
+                .as_str()
+                .and_then(|path| std::fs::canonicalize(path).ok())
+                .as_deref()
+                != Some(cwd.as_path())
+        {
+            return Err(profile_error(
+                "Codex did not confirm the isolated working directory.",
+            ));
+        }
+        if spec
+            .model
+            .as_ref()
+            .is_some_and(|model| model != &profile.model)
+        {
+            return Err(profile_error(
+                "Codex did not confirm the locally selected model.",
+            ));
+        }
         server.rpc.check_queue(&thread_id)?;
-        if cfg.mode == ProfileMode::Workspace {
+        if cfg.mode != ProfileMode::Custom {
             let inventory = server.rpc.request(
                 "mcpServerStatus/list",
                 json!({"threadId":thread_id,"limit":100}),
@@ -164,7 +266,7 @@ impl Adapter for Codex {
                 || !inventory["nextCursor"].is_null()
             {
                 return Err(profile_error(
-                    "Workspace exposes an unverified MCP tool inventory.",
+                    "The selected profile exposes an unverified MCP tool inventory.",
                 ));
             }
         }
@@ -175,7 +277,21 @@ impl Adapter for Codex {
             json!({"threadId":thread_id,"name":"i.rich conversation"}),
         )?;
         let locator = format!("unix://{}", server.socket.locator.display());
-        let mut tui = policy.client_command(cfg);
+        let mut tui = if cfg.mode == ProfileMode::IrichOnly {
+            let mut command = policy.command(cfg);
+            command.args([
+                "--model",
+                ONLY_MODEL,
+                "--sandbox",
+                "read-only",
+                "--ask-for-approval",
+                "never",
+            ]);
+            command
+        } else {
+            policy.client_command(cfg)
+        };
+        tui.current_dir(cwd);
         tui.args(["--remote", &locator, "resume", &thread_id]);
         let (terminal, mut tui) = TerminalTarget::start(&spec.runtime_dir, "irich", &tui)?;
         thread::sleep(Duration::from_millis(300));
@@ -188,6 +304,7 @@ impl Adapter for Codex {
             socket: server.socket.clone(),
             process: server.process.clone(),
             profile: Some(profile),
+            tools: spec.tools,
         };
         let Server { rpc, mut child, .. } = server;
         let processes = OwnedProcesses {
@@ -368,9 +485,9 @@ impl Policy {
         let home =
             configured_home(cfg).ok_or_else(|| profile_error("No Codex profile is configured."))?;
         let mut config = Vec::new();
-        if cfg.mode == ProfileMode::Workspace {
+        if cfg.mode != ProfileMode::Custom {
             let private = cfg.codex_home.as_ref().ok_or_else(|| {
-                profile_error("Configure an isolated --codex-home for Workspace.")
+                profile_error("Configure an isolated --codex-home for the restricted profile.")
             })?;
             let personal = dirs::home_dir()
                 .ok_or_else(|| profile_error("The user's home could not be verified."))?;
@@ -395,7 +512,41 @@ impl Policy {
                     "Workspace requires a separate private Codex home.",
                 ));
             }
-
+        }
+        if cfg.mode == ProfileMode::IrichOnly {
+            if cfg.model.as_deref() != Some(ONLY_MODEL) {
+                return Err(profile_error(
+                    "Select --model gpt-5.4 for the verified Codex i.rich only profile.",
+                ));
+            }
+            if version(&cfg.binary)? != ONLY_VERSION {
+                return Err(profile_error(
+                    "This Codex version has no verified exclusive tool profile.",
+                ));
+            }
+            config.extend(
+                ONLY_FEATURES
+                    .iter()
+                    .map(|feature| format!("features.{feature}=false")),
+            );
+            config.extend([
+                "agents.enabled=false".into(),
+                "features.default_mode_request_user_input=true".into(),
+                r#"approval_policy="never""#.into(),
+                r#"sandbox_mode="read-only""#.into(),
+                r#"web_search="disabled""#.into(),
+                format!(r#"model="{ONLY_MODEL}""#),
+                r#"model_provider="openai""#.into(),
+                "mcp_servers={}".into(),
+                "projects={}".into(),
+                "plugins={}".into(),
+            ]);
+        }
+        if cfg.mode == ProfileMode::Workspace {
+            let private = &home;
+            let default = dirs::home_dir()
+                .ok_or_else(|| profile_error("The user's home could not be verified."))?
+                .join(".codex");
             let mut filesystem = vec![
                 (":minimal".to_owned(), "read"),
                 (cfg.workspace.to_string_lossy().into_owned(), "write"),
@@ -497,6 +648,38 @@ impl Policy {
         Ok(())
     }
 
+    fn verify_only(&self, rpc: &mut Rpc, cwd: &Path) -> Result<()> {
+        let result = rpc.request("config/read", json!({"cwd":cwd,"includeLayers":true}))?;
+        let config = &result["config"];
+        let disabled_dependencies = ["mcp_servers", "plugins", "projects"].iter().all(|key| {
+            config[key].is_null()
+                || config[key]
+                    .as_object()
+                    .is_some_and(|values| values.is_empty())
+        });
+        if rpc.version != ONLY_VERSION
+            || !disabled_dependencies
+            || config["approval_policy"] != "never"
+            || config["sandbox_mode"] != "read-only"
+            || config["web_search"] != "disabled"
+            || !config["model_catalog_json"].is_null()
+            || !config["openai_base_url"].is_null()
+            || config["model_provider"]
+                .as_str()
+                .is_some_and(|provider| provider != "openai")
+            || config["agents"]["enabled"] != false
+            || config["features"]["default_mode_request_user_input"] != true
+            || ONLY_FEATURES
+                .iter()
+                .any(|feature| config["features"][feature] != false)
+        {
+            return Err(profile_error(
+                "Codex did not verify the exclusive i.rich tool policy.",
+            ));
+        }
+        Ok(())
+    }
+
     fn effective_profile(
         &self,
         cfg: &AgentConfig,
@@ -539,6 +722,16 @@ impl Policy {
                     "Codex did not confirm the Workspace sandbox and approval settings.",
                 ));
             }
+        }
+        if self.mode == ProfileMode::IrichOnly
+            && (sandbox != "readOnly"
+                || result["sandbox"]["networkAccess"] != false
+                || approval != "never"
+                || model != ONLY_MODEL)
+        {
+            return Err(profile_error(
+                "Codex did not verify the exclusive profile's model, sandbox and approval policy.",
+            ));
         }
         Ok(EffectiveProfile {
             mode: self.mode,
@@ -610,6 +803,7 @@ struct Rpc {
     next_id: u64,
     version: String,
     home: PathBuf,
+    tool_calls: std::collections::VecDeque<Value>,
 }
 
 impl Rpc {
@@ -638,6 +832,7 @@ impl Rpc {
             next_id: 1,
             version: String::new(),
             home: PathBuf::new(),
+            tool_calls: Default::default(),
         };
         let response = rpc.request(
             "initialize",
@@ -753,7 +948,11 @@ impl Rpc {
             let Some(message) = self.message()? else {
                 continue;
             };
-            if message.get("method").is_some() {
+            if message["method"] == "item/tool/call" {
+                if self.tool_calls.len() < 8 {
+                    self.tool_calls.push_back(message);
+                }
+            } else if message.get("method").is_some() {
                 observe(message);
             } else if message["id"] == id {
                 return message
@@ -853,11 +1052,29 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
     let (native_link, operational) = mpsc::channel();
     let thread_id = source.thread_id.clone();
     let terminal = owned.as_ref().map(|processes| processes.terminal.clone());
+    let tool_scope = source.tools.clone();
     thread::spawn(move || {
+        let (tool_tx, tool_rx) = mpsc::channel();
+        let mut requested = std::collections::BTreeSet::new();
         let mut active = None;
         let mut native_link = Some(native_link);
         let mut stop_requested = false;
         loop {
+            for (key, result) in tool_rx.try_iter() {
+                requested.remove(&key);
+                if rpc.write(result).is_err() {
+                    return;
+                }
+            }
+            while let Some(message) = rpc.tool_calls.pop_front() {
+                native_tool(
+                    message,
+                    &thread_id,
+                    tool_scope.as_ref(),
+                    &mut requested,
+                    &tool_tx,
+                );
+            }
             match incoming.try_recv() {
                 Ok(AdapterCommand::Send { command_id, text }) if active.is_none() => {
                     match begin_turn(&mut rpc, &thread_id, &command_id, &text) {
@@ -943,6 +1160,15 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                 Err(TryRecvError::Empty) => {}
             }
             match rpc.message() {
+                Ok(Some(message)) if message["method"] == "item/tool/call" => {
+                    native_tool(
+                        message,
+                        &thread_id,
+                        tool_scope.as_ref(),
+                        &mut requested,
+                        &tool_tx,
+                    );
+                }
                 Ok(Some(message)) => {
                     if let Some(turn) = &mut active {
                         forward(&thread_id, turn, message, &outgoing);
@@ -996,6 +1222,57 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
         events,
         operational,
     }
+}
+
+fn native_tool(
+    message: Value,
+    thread: &str,
+    scope: Option<&tools::Scope>,
+    requested: &mut std::collections::BTreeSet<String>,
+    replies: &mpsc::Sender<(String, Value)>,
+) {
+    let Some(scope) = scope else {
+        return;
+    };
+    let params = &message["params"];
+    let id = &message["id"];
+    let Some(name) = params["tool"]
+        .as_str()
+        .filter(|name| name.starts_with("irich_"))
+    else {
+        return;
+    };
+    let Some(turn) = params["turnId"].as_str() else {
+        return;
+    };
+    if params["threadId"] != thread
+        || !params["namespace"].is_null()
+        || !(id.is_number() || id.is_string())
+        || requested.len() >= 8
+    {
+        return;
+    }
+    let key = id.to_string();
+    if !requested.insert(key.clone()) {
+        return;
+    }
+    let root = scope.root.clone();
+    let proof = tools::Proof::Codex {
+        session: scope.session.clone(),
+        thread: thread.to_owned(),
+        native_turn: turn.to_owned(),
+    };
+    let replies = replies.clone();
+    let id = id.clone();
+    let name = name.to_owned();
+    let arguments = params["arguments"].clone();
+    thread::spawn(move || {
+        let value = tools::invoke(&root, proof, &name, arguments)
+            .unwrap_or_else(|error| tools::tool_error(error.code()));
+        let reply = json!({"id":id,"result":{"success":value.get("error").is_none(),
+            "contentItems":[{"type":"inputText","text":value.to_string()}]}});
+        let _ = replies.send((key, reply));
+    });
 }
 
 fn wait_for_stop(

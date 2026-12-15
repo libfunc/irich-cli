@@ -29,6 +29,9 @@ pub struct AgentOptions {
     pub profile_mode: ProfileMode,
     #[arg(long)]
     pub binary: Option<PathBuf>,
+    /// Pin the model used for new managed conversations.
+    #[arg(long)]
+    pub model: Option<String>,
     #[arg(long)]
     pub codex_home: Option<PathBuf>,
     /// Dedicated Claude Code configuration and login directory.
@@ -59,6 +62,9 @@ pub struct AgentUpdate {
     pub profile_mode: Option<ProfileMode>,
     #[arg(long)]
     pub binary: Option<PathBuf>,
+    /// Pin the model used for new managed conversations.
+    #[arg(long)]
+    pub model: Option<String>,
     #[arg(long)]
     pub codex_home: Option<PathBuf>,
     #[arg(long)]
@@ -79,6 +85,8 @@ pub struct AgentConfig {
     pub mode: ProfileMode,
     pub harness: Harness,
     pub binary: PathBuf,
+    #[serde(default)]
+    pub model: Option<String>,
     pub codex_home: Option<PathBuf>,
     #[serde(default)]
     pub claude_home: Option<PathBuf>,
@@ -116,6 +124,7 @@ impl AgentConfig {
             "name": self.name,
             "harness": self.harness,
             "profile": self.mode,
+            "model": self.model,
             "profile_revision": self.revision.to_string(),
             "workspace_alias": self.workspace_alias,
         })
@@ -198,6 +207,7 @@ impl StateDir {
                     .as_deref()
                     .unwrap_or(Path::new(options.harness.binary_name())),
             )?,
+            model: options.model.as_deref().map(model_name).transpose()?,
             codex_home: options.codex_home.as_deref().map(directory).transpose()?,
             claude_home: options.claude_home.as_deref().map(directory).transpose()?,
             claude_development_channel: options.claude_development_channel,
@@ -236,6 +246,9 @@ impl StateDir {
         if let Some(binary) = &options.binary {
             agent.binary = executable(binary)?;
         }
+        if let Some(model) = &options.model {
+            agent.model = Some(model_name(model)?);
+        }
         if let Some(home) = &options.codex_home {
             agent.codex_home = Some(directory(home)?);
         }
@@ -254,6 +267,7 @@ impl StateDir {
         }
         if agent.workspace != previous.workspace
             || agent.binary != previous.binary
+            || agent.model != previous.model
             || agent.codex_home != previous.codex_home
             || agent.claude_home != previous.claude_home
             || agent.claude_development_channel != previous.claude_development_channel
@@ -296,6 +310,18 @@ impl StateDir {
         }
         Ok(path)
     }
+}
+
+fn model_name(model: &str) -> Result<String> {
+    if model.is_empty()
+        || model.len() > 128
+        || !model.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'/' | b':')
+        })
+    {
+        return Err(Error::usage("Enter an exact local model name."));
+    }
+    Ok(model.to_owned())
 }
 
 fn validate_alias(alias: &str) -> Result<()> {

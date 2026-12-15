@@ -1,0 +1,4074 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Examples",
+  "type": "object",
+  "properties": {
+    "agent_catalog": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "agent_ceiling_update": {
+      "$ref": "#/$defs/AgentCeilingUpdate"
+    },
+    "agent_removed": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "agents": {
+      "$ref": "#/$defs/ConnectedPage2"
+    },
+    "approval_requested": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "approval_resolved": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "approval_sending": {
+      "$ref": "#/$defs/ChatMessage"
+    },
+    "bridge_bindings": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "bridge_hello": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "bridge_ready": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "bridge_reconcile": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "bridge_turn": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "bridge_welcome": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "browser_hello": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "browser_ready": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "browser_ticket": {
+      "$ref": "#/$defs/BrowserTicket"
+    },
+    "chat_deleted": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "chat_updated": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "chats": {
+      "$ref": "#/$defs/ChatPage"
+    },
+    "command_stage": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "conversation_offer": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "create_chat": {
+      "$ref": "#/$defs/CreateChatRequest"
+    },
+    "decide_approval": {
+      "$ref": "#/$defs/DecideApprovalRequest"
+    },
+    "delete_chat": {
+      "$ref": "#/$defs/DeleteChatRequest"
+    },
+    "delete_history": {
+      "$ref": "#/$defs/DeleteHistoryRequest"
+    },
+    "devices": {
+      "$ref": "#/$defs/ConnectedPage"
+    },
+    "download_request": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "durable_event_receipt": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "error": {
+      "$ref": "#/$defs/ConnectedErrorResponse"
+    },
+    "history_reset": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "major": {
+      "type": "integer",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0
+    },
+    "messages": {
+      "$ref": "#/$defs/ConnectedPage4"
+    },
+    "minor": {
+      "type": "integer",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0
+    },
+    "offers": {
+      "$ref": "#/$defs/ConnectedPage3"
+    },
+    "pair_approve_request": {
+      "$ref": "#/$defs/PairApproveRequest"
+    },
+    "pair_confirm_declined": {
+      "$ref": "#/$defs/PairConfirmResponse"
+    },
+    "pair_confirm_paired": {
+      "$ref": "#/$defs/PairConfirmResponse"
+    },
+    "pair_confirm_request": {
+      "$ref": "#/$defs/PairConfirmRequest"
+    },
+    "pair_poll_approved": {
+      "$ref": "#/$defs/PairPollResponse"
+    },
+    "pair_poll_pending": {
+      "$ref": "#/$defs/PairPollResponse"
+    },
+    "pair_poll_request": {
+      "$ref": "#/$defs/PairPollRequest"
+    },
+    "pair_review_request": {
+      "$ref": "#/$defs/PairReviewRequest"
+    },
+    "pair_review_response": {
+      "$ref": "#/$defs/PairReviewResponse"
+    },
+    "pair_start_request": {
+      "$ref": "#/$defs/PairStartRequest"
+    },
+    "pair_start_response": {
+      "$ref": "#/$defs/PairStartResponse"
+    },
+    "refresh": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "resume_chat": {
+      "$ref": "#/$defs/SessionRequest"
+    },
+    "revoke": {
+      "$ref": "#/$defs/RevokeConnectionRequest"
+    },
+    "send_message": {
+      "$ref": "#/$defs/SendMessageRequest"
+    },
+    "send_with_upload": {
+      "$ref": "#/$defs/SendMessageRequest"
+    },
+    "session_ready": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "start_session": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "subscribe": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "subscribed": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tab_bind": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tab_binding": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tab_failure": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tab_reply": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tab_request": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tab_route": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tab_unbind": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tool_call": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tool_catalog": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tool_failure": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tool_list": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "tool_result": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "transfer_permit": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "turn_fragment": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "turn_result": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "turn_with_upload": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "upgrade_required": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "upload_receipt": {
+      "$ref": "#/$defs/DatasetReceipt"
+    },
+    "upload_request": {
+      "$ref": "#/$defs/Envelope"
+    }
+  },
+  "required": [
+    "major",
+    "minor",
+    "pair_start_request",
+    "pair_start_response",
+    "pair_poll_request",
+    "pair_poll_pending",
+    "pair_poll_approved",
+    "pair_review_request",
+    "pair_review_response",
+    "pair_approve_request",
+    "pair_confirm_request",
+    "pair_confirm_paired",
+    "pair_confirm_declined",
+    "devices",
+    "agents",
+    "agent_ceiling_update",
+    "revoke",
+    "agent_catalog",
+    "agent_removed",
+    "chats",
+    "offers",
+    "messages",
+    "create_chat",
+    "resume_chat",
+    "send_message",
+    "decide_approval",
+    "delete_chat",
+    "delete_history",
+    "conversation_offer",
+    "start_session",
+    "bridge_turn",
+    "command_stage",
+    "session_ready",
+    "turn_result",
+    "approval_requested",
+    "approval_sending",
+    "approval_resolved",
+    "durable_event_receipt",
+    "history_reset",
+    "tool_list",
+    "tool_catalog",
+    "tool_call",
+    "tool_result",
+    "tool_failure",
+    "download_request",
+    "upload_request",
+    "transfer_permit",
+    "error",
+    "upgrade_required",
+    "bridge_hello",
+    "bridge_welcome",
+    "bridge_bindings",
+    "bridge_reconcile",
+    "bridge_ready",
+    "browser_ticket",
+    "browser_hello",
+    "browser_ready",
+    "subscribe",
+    "subscribed",
+    "chat_updated",
+    "chat_deleted",
+    "refresh",
+    "turn_fragment",
+    "tab_bind",
+    "tab_binding",
+    "tab_route",
+    "tab_unbind",
+    "tab_request",
+    "tab_reply",
+    "tab_failure",
+    "send_with_upload",
+    "turn_with_upload",
+    "upload_receipt"
+  ],
+  "$defs": {
+    "AgentAnnouncement": {
+      "description": "A display-only description of a local configuration. It never includes a path.",
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/AgentCapabilities"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "profile": {
+          "$ref": "#/$defs/AgentProfile"
+        },
+        "profile_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "version": {
+          "type": "string"
+        },
+        "workspace_alias": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "harness",
+        "version",
+        "workspace_alias",
+        "profile",
+        "capabilities",
+        "profile_revision"
+      ]
+    },
+    "AgentCapabilities": {
+      "type": "object",
+      "properties": {
+        "approvals": {
+          "type": "boolean",
+          "default": false
+        },
+        "attach_live": {
+          "type": "boolean",
+          "default": false
+        },
+        "correlate_turns": {
+          "type": "boolean",
+          "default": false
+        },
+        "interrupt": {
+          "type": "boolean",
+          "default": false
+        },
+        "new": {
+          "type": "boolean",
+          "default": false
+        },
+        "profiles": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AgentProfile"
+          }
+        },
+        "resume_same": {
+          "type": "boolean",
+          "default": false
+        },
+        "terminal": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "AgentCatalog": {
+      "type": "object",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentAnnouncement"
+          },
+          "maxItems": 128
+        }
+      },
+      "required": [
+        "agents"
+      ]
+    },
+    "AgentCeilingUpdate": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Permission"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "expected_revision",
+        "permissions"
+      ]
+    },
+    "AgentId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{21}[AQgw]$"
+    },
+    "AgentProfile": {
+      "type": "string",
+      "enum": [
+        "irich_only",
+        "workspace",
+        "custom"
+      ]
+    },
+    "AgentRemoved": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "profile_revision": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "id",
+        "profile_revision"
+      ]
+    },
+    "AgentView": {
+      "description": "A display-only description of a local configuration. It never includes a path.",
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/AgentCapabilities"
+        },
+        "device_id": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Permission"
+          }
+        },
+        "profile": {
+          "$ref": "#/$defs/AgentProfile"
+        },
+        "profile_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "suggested_permissions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Permission"
+          }
+        },
+        "version": {
+          "type": "string"
+        },
+        "workspace_alias": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "harness",
+        "version",
+        "workspace_alias",
+        "profile",
+        "capabilities",
+        "profile_revision",
+        "device_id",
+        "revision",
+        "permissions",
+        "suggested_permissions",
+        "revoked"
+      ]
+    },
+    "ApprovalDecision": {
+      "type": "string",
+      "enum": [
+        "allow_once",
+        "deny"
+      ]
+    },
+    "ApprovalDecisionPayload": {
+      "type": "object",
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/ApprovalDecision"
+        },
+        "request_fingerprint": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "decision",
+        "request_fingerprint"
+      ]
+    },
+    "ApprovalOutcome": {
+      "description": "Terminal state the bridge reports for an approval request.",
+      "type": "string",
+      "enum": [
+        "allowed",
+        "denied",
+        "expired",
+        "outcome_unknown"
+      ]
+    },
+    "ApprovalRequested": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "expires_in_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_fingerprint": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "scope",
+        "request_fingerprint",
+        "expires_in_seconds"
+      ]
+    },
+    "ApprovalResolved": {
+      "type": "object",
+      "properties": {
+        "request_fingerprint": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ApprovalOutcome"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "request_fingerprint"
+      ]
+    },
+    "ApprovalStatus": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "sending",
+        "allowed",
+        "denied",
+        "expired",
+        "outcome_unknown"
+      ]
+    },
+    "ApprovalView": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ApprovalStatus"
+        },
+        "turn_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "turn_id",
+        "request_id",
+        "action",
+        "scope",
+        "status"
+      ]
+    },
+    "BridgeBinding": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "chat_id": {
+          "$ref": "#/$defs/ChatId"
+        },
+        "generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "history_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Permission"
+          }
+        },
+        "revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "seq": {
+          "$ref": "#/$defs/Counter"
+        },
+        "session_id": {
+          "$ref": "#/$defs/ConnectedSessionId"
+        },
+        "source_id": {
+          "$ref": "#/$defs/LocalSourceId"
+        },
+        "status": {
+          "$ref": "#/$defs/ChatStatus"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "chat_id",
+        "agent_id",
+        "session_id",
+        "generation",
+        "revision",
+        "history_generation",
+        "source_id",
+        "status",
+        "seq",
+        "permissions"
+      ]
+    },
+    "BridgeBindings": {
+      "type": "object",
+      "properties": {
+        "bindings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BridgeBinding"
+          }
+        }
+      },
+      "required": [
+        "bindings"
+      ]
+    },
+    "BridgeReconcile": {
+      "type": "object",
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CommandReconcile"
+          }
+        },
+        "missing_sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReconcileBinding"
+          }
+        }
+      },
+      "required": [
+        "commands",
+        "missing_sessions"
+      ]
+    },
+    "BridgeWelcome": {
+      "type": "object",
+      "properties": {
+        "bindings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BridgeBinding"
+          }
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingDelivery"
+          }
+        }
+      },
+      "required": [
+        "bindings",
+        "pending"
+      ]
+    },
+    "BrowserHello": {
+      "type": "object",
+      "properties": {
+        "ticket": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket"
+      ]
+    },
+    "BrowserReady": {
+      "type": "object",
+      "properties": {
+        "history_generation": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "history_generation"
+      ]
+    },
+    "BrowserTicket": {
+      "type": "object",
+      "properties": {
+        "expires_in_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "ticket": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket",
+        "expires_in_seconds"
+      ]
+    },
+    "ChatDeleted": {
+      "type": "object",
+      "properties": {
+        "chat_id": {
+          "$ref": "#/$defs/ChatId"
+        }
+      },
+      "required": [
+        "chat_id"
+      ]
+    },
+    "ChatDraft": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/DraftKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "text"
+      ]
+    },
+    "ChatId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{21}[AQgw]$"
+    },
+    "ChatMessage": {
+      "type": "object",
+      "properties": {
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "references": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ChatReference"
+          }
+        },
+        "results": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ResultLink"
+          }
+        },
+        "role": {
+          "$ref": "#/$defs/MessageRole"
+        },
+        "seq": {
+          "$ref": "#/$defs/Counter"
+        },
+        "steps": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ChatStep"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "seq",
+        "role",
+        "text"
+      ]
+    },
+    "ChatPage": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "history_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatView"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items",
+        "history_generation",
+        "enabled"
+      ]
+    },
+    "ChatReference": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "board"
+            },
+            "version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "list"
+            },
+            "version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "query"
+            },
+            "version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "dataset"
+            },
+            "version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "wallet"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "address"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "hedge"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "address"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "wrapped"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "address"
+          ]
+        }
+      ]
+    },
+    "ChatSource": {
+      "type": "string",
+      "enum": [
+        "managed",
+        "external"
+      ]
+    },
+    "ChatStatus": {
+      "type": "string",
+      "enum": [
+        "starting",
+        "ready",
+        "working",
+        "awaiting_approval",
+        "busy",
+        "offline",
+        "stopping",
+        "stopped",
+        "disconnected",
+        "revoked",
+        "reconnecting",
+        "reconnect_required",
+        "outcome_unknown"
+      ]
+    },
+    "ChatStep": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/StepStatus"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "status"
+      ]
+    },
+    "ChatUpdated": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatMessage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seq": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ChatView": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "device_id": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grant_revision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/ChatId"
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Permission"
+          }
+        },
+        "preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "$ref": "#/$defs/AgentProfile"
+        },
+        "revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectedSessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/ChatSource"
+        },
+        "status": {
+          "$ref": "#/$defs/ChatStatus"
+        },
+        "title": {
+          "type": "string"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updated_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "device_id",
+        "title",
+        "source",
+        "profile",
+        "permissions",
+        "revision",
+        "updated_at",
+        "status"
+      ]
+    },
+    "ColumnSpec": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "nullable": {
+          "type": "boolean"
+        },
+        "sensitive": {
+          "type": "boolean",
+          "default": false
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "value_type": {
+          "$ref": "#/$defs/ValueType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value_type",
+        "nullable"
+      ]
+    },
+    "CommandDisposition": {
+      "type": "string",
+      "enum": [
+        "not_received",
+        "retained",
+        "outcome_unknown"
+      ]
+    },
+    "CommandReconcile": {
+      "type": "object",
+      "properties": {
+        "disposition": {
+          "$ref": "#/$defs/CommandDisposition"
+        },
+        "generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "session_id": {
+          "$ref": "#/$defs/ConnectedSessionId"
+        },
+        "source_id": {
+          "$ref": "#/$defs/LocalSourceId"
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "generation",
+        "revision",
+        "source_id",
+        "disposition"
+      ]
+    },
+    "CommandStage": {
+      "type": "object",
+      "properties": {
+        "command_id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "stage": {
+          "$ref": "#/$defs/DeliveryStage"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "command_id",
+        "stage"
+      ]
+    },
+    "ConnectedErrorResponse": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retry_after_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "ConnectedPage": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeviceView"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ]
+    },
+    "ConnectedPage2": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentView"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ]
+    },
+    "ConnectedPage3": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OfferView"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ]
+    },
+    "ConnectedPage4": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "items"
+      ]
+    },
+    "ConnectedSessionId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{21}[AQgw]$"
+    },
+    "ConversationOffer": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "expires_at": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "profile": {
+          "$ref": "#/$defs/AgentProfile"
+        },
+        "source_id": {
+          "$ref": "#/$defs/LocalSourceId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "agent_id",
+        "source_id",
+        "label",
+        "profile",
+        "expires_at"
+      ]
+    },
+    "Counter": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "CreateChatRequest": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "chat_id": {
+          "$ref": "#/$defs/ChatId"
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "history_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "offer_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Permission"
+          }
+        },
+        "profile": {
+          "$ref": "#/$defs/AgentProfile"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "chat_id",
+        "history_generation",
+        "title",
+        "agent_id",
+        "expected_revision",
+        "profile",
+        "permissions"
+      ]
+    },
+    "DataSchema": {
+      "type": "object",
+      "properties": {
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ColumnSpec"
+          }
+        },
+        "key": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "columns"
+      ]
+    },
+    "DatasetReceipt": {
+      "description": "A durable operation result that grants no access to a file or its metadata.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "version",
+        "revision"
+      ]
+    },
+    "DecideApprovalRequest": {
+      "type": "object",
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/ApprovalDecision"
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "request_id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "session_id": {
+          "$ref": "#/$defs/ConnectedSessionId"
+        },
+        "turn_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "expected_revision",
+        "session_id",
+        "generation",
+        "turn_id",
+        "request_id",
+        "decision"
+      ]
+    },
+    "DeleteChatRequest": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectedSessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "expected_revision"
+      ]
+    },
+    "DeleteHistoryRequest": {
+      "type": "object",
+      "properties": {
+        "history_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "history_generation"
+      ]
+    },
+    "DeliveryKind": {
+      "type": "string",
+      "enum": [
+        "start_session",
+        "turn",
+        "stop_session",
+        "interrupt",
+        "session_permissions",
+        "approval_decision"
+      ]
+    },
+    "DeliveryStage": {
+      "type": "string",
+      "enum": [
+        "accepted",
+        "received",
+        "started",
+        "completed",
+        "outcome_unknown"
+      ]
+    },
+    "DeviceDescription": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "os",
+        "version"
+      ]
+    },
+    "DeviceId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{21}[AQgw]$"
+    },
+    "DeviceView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "os": {
+          "type": "string"
+        },
+        "revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "os",
+        "version",
+        "revision",
+        "online",
+        "revoked"
+      ]
+    },
+    "DraftKind": {
+      "type": "string",
+      "enum": [
+        "board",
+        "list",
+        "query"
+      ]
+    },
+    "EmptyPayload": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "Envelope": {
+      "description": "An operation or event. Address fields are validated for each message by its receiver.",
+      "type": "object",
+      "properties": {
+        "chat_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "major": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "minor": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectedSessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/EmptyPayload"
+            },
+            "type": {
+              "type": "string",
+              "const": "bridge_hello"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/BridgeWelcome"
+            },
+            "type": {
+              "type": "string",
+              "const": "bridge_welcome"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/BridgeBindings"
+            },
+            "type": {
+              "type": "string",
+              "const": "bridge_bindings"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/BridgeReconcile"
+            },
+            "type": {
+              "type": "string",
+              "const": "bridge_reconcile"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/EmptyPayload"
+            },
+            "type": {
+              "type": "string",
+              "const": "bridge_ready"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/BrowserHello"
+            },
+            "type": {
+              "type": "string",
+              "const": "browser_hello"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/BrowserReady"
+            },
+            "type": {
+              "type": "string",
+              "const": "browser_ready"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/Subscription"
+            },
+            "type": {
+              "type": "string",
+              "const": "subscribe"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/Subscription"
+            },
+            "type": {
+              "type": "string",
+              "const": "subscribed"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/EmptyPayload"
+            },
+            "type": {
+              "type": "string",
+              "const": "refresh"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ChatDeleted"
+            },
+            "type": {
+              "type": "string",
+              "const": "chat_deleted"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ConnectedErrorResponse"
+            },
+            "type": {
+              "type": "string",
+              "const": "error"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TurnFragment"
+            },
+            "type": {
+              "type": "string",
+              "const": "turn_fragment"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TabShare"
+            },
+            "type": {
+              "type": "string",
+              "const": "tab_bind"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TabBinding"
+            },
+            "type": {
+              "type": "string",
+              "const": "tab_binding"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TabRoute"
+            },
+            "type": {
+              "type": "string",
+              "const": "tab_route"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TabUnbind"
+            },
+            "type": {
+              "type": "string",
+              "const": "tab_unbind"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TabRequest"
+            },
+            "type": {
+              "type": "string",
+              "const": "tab_request"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TabReply"
+            },
+            "type": {
+              "type": "string",
+              "const": "tab_reply"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/AgentCatalog"
+            },
+            "type": {
+              "type": "string",
+              "const": "agent_catalog"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/AgentRemoved"
+            },
+            "type": {
+              "type": "string",
+              "const": "agent_removed"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ConversationOffer"
+            },
+            "type": {
+              "type": "string",
+              "const": "conversation_offer"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/StartSession"
+            },
+            "type": {
+              "type": "string",
+              "const": "start_session"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TurnPayload"
+            },
+            "type": {
+              "type": "string",
+              "const": "turn"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/EmptyPayload"
+            },
+            "type": {
+              "type": "string",
+              "const": "stop_session"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/EmptyPayload"
+            },
+            "type": {
+              "type": "string",
+              "const": "disconnect_session"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/EmptyPayload"
+            },
+            "type": {
+              "type": "string",
+              "const": "interrupt"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/SessionPermissions"
+            },
+            "type": {
+              "type": "string",
+              "const": "session_permissions"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ApprovalDecisionPayload"
+            },
+            "type": {
+              "type": "string",
+              "const": "approval_decision"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/CommandStage"
+            },
+            "type": {
+              "type": "string",
+              "const": "command_stage"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/SessionState"
+            },
+            "type": {
+              "type": "string",
+              "const": "session_state"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TurnResult"
+            },
+            "type": {
+              "type": "string",
+              "const": "turn_result"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ApprovalRequested"
+            },
+            "type": {
+              "type": "string",
+              "const": "approval_requested"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ApprovalResolved"
+            },
+            "type": {
+              "type": "string",
+              "const": "approval_resolved"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/EventReceipt"
+            },
+            "type": {
+              "type": "string",
+              "const": "event_receipt"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ChatUpdated"
+            },
+            "type": {
+              "type": "string",
+              "const": "chat_updated"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ChatUpdated"
+            },
+            "type": {
+              "type": "string",
+              "const": "message"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/HistoryReset"
+            },
+            "type": {
+              "type": "string",
+              "const": "history_reset"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/EmptyPayload"
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_list"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ToolCatalog"
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_catalog"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ToolCall"
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_call"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/ToolResult"
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_result"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TransferRequest"
+            },
+            "type": {
+              "type": "string",
+              "const": "transfer_request"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "$ref": "#/$defs/TransferPermit"
+            },
+            "type": {
+              "type": "string",
+              "const": "transfer_permit"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        }
+      ],
+      "required": [
+        "major",
+        "minor",
+        "id"
+      ]
+    },
+    "EventReceipt": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "replay": {
+          "type": "boolean"
+        },
+        "seq": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "replay"
+      ]
+    },
+    "HistoryReset": {
+      "type": "object",
+      "properties": {
+        "deleted_chat_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "history_generation": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "history_generation"
+      ]
+    },
+    "ImportExportSource": {
+      "description": "A known exported projection contributing to the uploaded data.",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reference": {
+          "$ref": "#/$defs/ResearchRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "columns"
+      ]
+    },
+    "ImportMode": {
+      "type": "string",
+      "enum": [
+        "create",
+        "replace",
+        "append",
+        "upsert"
+      ]
+    },
+    "ImportProvenance": {
+      "description": "Author-provided context for the completed table.",
+      "type": "object",
+      "properties": {
+        "coverage": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "exports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ImportExportSource"
+          }
+        },
+        "methodology": {
+          "type": "string",
+          "default": ""
+        },
+        "observed_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "source": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
+    "LocalSourceId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{21}[AQgw]$"
+    },
+    "MessageRole": {
+      "type": "string",
+      "enum": [
+        "user",
+        "assistant"
+      ]
+    },
+    "OfferView": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "device_id": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "expires_at": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "label": {
+          "type": "string"
+        },
+        "profile": {
+          "$ref": "#/$defs/AgentProfile"
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "device_id",
+        "label",
+        "profile",
+        "expires_at"
+      ]
+    },
+    "OperationId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{21}[AQgw]$"
+    },
+    "PairAccount": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ]
+    },
+    "PairApproveRequest": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "review_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "review_id"
+      ]
+    },
+    "PairConfirmRequest": {
+      "type": "object",
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "approve": {
+          "type": "boolean"
+        },
+        "pairing_secret": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pairing_secret",
+        "account_id",
+        "approve"
+      ]
+    },
+    "PairConfirmResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "device_id": {
+              "$ref": "#/$defs/DeviceId"
+            },
+            "device_secret": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string",
+              "const": "paired"
+            }
+          },
+          "required": [
+            "state",
+            "device_id",
+            "device_secret"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "declined"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        }
+      ]
+    },
+    "PairPollRequest": {
+      "type": "object",
+      "properties": {
+        "pairing_secret": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pairing_secret"
+      ]
+    },
+    "PairPollResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "pending"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "account": {
+              "$ref": "#/$defs/PairAccount"
+            },
+            "device": {
+              "$ref": "#/$defs/DeviceDescription"
+            },
+            "state": {
+              "type": "string",
+              "const": "approved"
+            }
+          },
+          "required": [
+            "state",
+            "account",
+            "device"
+          ]
+        }
+      ]
+    },
+    "PairReviewRequest": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code"
+      ]
+    },
+    "PairReviewResponse": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "$ref": "#/$defs/DeviceDescription"
+        },
+        "review_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "review_id",
+        "device"
+      ]
+    },
+    "PairStartRequest": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "minor": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor",
+        "name",
+        "os",
+        "version"
+      ]
+    },
+    "PairStartResponse": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "expires_in_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "major": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "minor": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "pairing_secret": {
+          "type": "string"
+        },
+        "poll_interval_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "verification_uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "major",
+        "minor",
+        "code",
+        "pairing_secret",
+        "verification_uri",
+        "expires_in_seconds",
+        "poll_interval_seconds"
+      ]
+    },
+    "PendingDelivery": {
+      "type": "object",
+      "properties": {
+        "chat_id": {
+          "$ref": "#/$defs/ChatId"
+        },
+        "generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "seq": {
+          "$ref": "#/$defs/Counter"
+        },
+        "session_id": {
+          "$ref": "#/$defs/ConnectedSessionId"
+        },
+        "source_id": {
+          "$ref": "#/$defs/LocalSourceId"
+        },
+        "stage": {
+          "$ref": "#/$defs/DeliveryStage"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "$ref": "#/$defs/DeliveryKind"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "chat_id",
+        "session_id",
+        "generation",
+        "revision",
+        "source_id",
+        "seq",
+        "stage"
+      ]
+    },
+    "Permission": {
+      "description": "Append new grants to preserve the durable Rapira discriminants.",
+      "type": "string",
+      "enum": [
+        "analytics.read",
+        "boards.read",
+        "boards.write",
+        "lists.read",
+        "lists.sensitive",
+        "lists.write",
+        "publish",
+        "delete",
+        "queries.read",
+        "queries.run",
+        "queries.write",
+        "datasets.read",
+        "datasets.write",
+        "datasets.sensitive",
+        "research.export",
+        "history.backfill"
+      ]
+    },
+    "ReconcileBinding": {
+      "type": "object",
+      "properties": {
+        "generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "session_id": {
+          "$ref": "#/$defs/ConnectedSessionId"
+        },
+        "source_id": {
+          "$ref": "#/$defs/LocalSourceId"
+        }
+      },
+      "required": [
+        "session_id",
+        "generation",
+        "revision",
+        "source_id"
+      ]
+    },
+    "ReferenceKind": {
+      "type": "string",
+      "enum": [
+        "board",
+        "list",
+        "query",
+        "dataset",
+        "wallet",
+        "hedge",
+        "wrapped"
+      ]
+    },
+    "ResearchExportRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "format": {
+              "$ref": "#/$defs/ResearchFileFormat"
+            },
+            "id": {
+              "$ref": "#/$defs/RunId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "run"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "format"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "columns": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "format": {
+              "$ref": "#/$defs/ResearchFileFormat"
+            },
+            "kind": {
+              "type": "string",
+              "const": "dataset"
+            },
+            "reference": {
+              "$ref": "#/$defs/ResearchRef"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "reference",
+            "format"
+          ]
+        }
+      ]
+    },
+    "ResearchFileFormat": {
+      "type": "string",
+      "enum": [
+        "csv",
+        "jsonl",
+        "parquet"
+      ]
+    },
+    "ResearchRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "query"
+            },
+            "version": {
+              "$ref": "#/$defs/VersionSelector"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "version"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "dataset"
+            },
+            "version": {
+              "$ref": "#/$defs/VersionSelector"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "version"
+          ]
+        }
+      ]
+    },
+    "ResultLink": {
+      "type": "object",
+      "properties": {
+        "href": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ReferenceKind"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "title",
+        "href"
+      ]
+    },
+    "RevokeConnectionRequest": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "expected_revision"
+      ]
+    },
+    "RunId": {
+      "description": "A run identifier carries no authority to access a result.",
+      "type": "string"
+    },
+    "SendMessageRequest": {
+      "type": "object",
+      "properties": {
+        "draft": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatDraft"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatReference"
+          },
+          "maxItems": 16
+        },
+        "session_id": {
+          "$ref": "#/$defs/ConnectedSessionId"
+        },
+        "text": {
+          "type": "string"
+        },
+        "upload_result": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "expected_revision",
+        "session_id",
+        "generation",
+        "text",
+        "references"
+      ]
+    },
+    "SessionAction": {
+      "type": "string",
+      "enum": [
+        "resume",
+        "stop",
+        "disconnect",
+        "interrupt",
+        "permissions"
+      ]
+    },
+    "SessionOutcome": {
+      "type": "string",
+      "enum": [
+        "ready",
+        "busy",
+        "stopped",
+        "reconnect_required",
+        "outcome_unknown"
+      ]
+    },
+    "SessionPermissions": {
+      "type": "object",
+      "properties": {
+        "permissions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Permission"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "permissions"
+      ]
+    },
+    "SessionRequest": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "permissions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Permission"
+          }
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectedSessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "$ref": "#/$defs/SessionAction"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "expected_revision"
+      ]
+    },
+    "SessionState": {
+      "type": "object",
+      "properties": {
+        "source_id": {
+          "$ref": "#/$defs/LocalSourceId"
+        },
+        "status": {
+          "$ref": "#/$defs/SessionOutcome"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_id",
+        "status"
+      ]
+    },
+    "StartSession": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "history_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "offer_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Permission"
+          }
+        },
+        "profile": {
+          "$ref": "#/$defs/AgentProfile"
+        },
+        "profile_revision": {
+          "$ref": "#/$defs/Counter"
+        },
+        "resume": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/ChatSource"
+        },
+        "source_id": {
+          "$ref": "#/$defs/LocalSourceId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "agent_id",
+        "profile_revision",
+        "history_generation",
+        "profile",
+        "permissions",
+        "source",
+        "source_id",
+        "resume"
+      ]
+    },
+    "StepStatus": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "working",
+        "failed"
+      ]
+    },
+    "Subscription": {
+      "type": "object",
+      "properties": {
+        "after": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Counter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "chat_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "history_generation": {
+          "$ref": "#/$defs/Counter"
+        }
+      },
+      "required": [
+        "history_generation"
+      ]
+    },
+    "TabBinding": {
+      "type": "object",
+      "properties": {
+        "proof": {
+          "description": "Browser-only proof of the live delegation. Never returned to the bridge.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "sections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TabSection"
+          }
+        },
+        "tab_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "tab_id",
+        "route_generation",
+        "sections"
+      ]
+    },
+    "TabFailure": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/TabFailureCode"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "TabFailureCode": {
+      "type": "string",
+      "enum": [
+        "tab_unavailable",
+        "stale_control",
+        "invalid_action"
+      ]
+    },
+    "TabReply": {
+      "type": "object",
+      "properties": {
+        "completed_steps": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TabFailure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": true,
+        "route_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "tab_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "tab_id",
+        "route_generation",
+        "ok"
+      ]
+    },
+    "TabRequest": {
+      "type": "object",
+      "properties": {
+        "route_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "tab_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "snapshot"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": true,
+            "type": {
+              "type": "string",
+              "const": "query"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "payload": true,
+            "type": {
+              "type": "string",
+              "const": "act"
+            }
+          },
+          "required": [
+            "type",
+            "payload"
+          ]
+        }
+      ],
+      "required": [
+        "tab_id",
+        "route_generation"
+      ]
+    },
+    "TabRoute": {
+      "type": "object",
+      "properties": {
+        "route_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "tab_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "tab_id",
+        "route_generation"
+      ]
+    },
+    "TabSection": {
+      "type": "string",
+      "enum": [
+        "library",
+        "wallet",
+        "hedge",
+        "wrapped",
+        "boards",
+        "lists",
+        "research",
+        "datasets"
+      ]
+    },
+    "TabShare": {
+      "type": "object",
+      "properties": {
+        "route_generation": {
+          "$ref": "#/$defs/Counter"
+        },
+        "sections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TabSection"
+          }
+        },
+        "tab_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "tab_id",
+        "route_generation",
+        "sections"
+      ]
+    },
+    "TabUnbind": {
+      "type": "object",
+      "properties": {
+        "tab_id": {
+          "$ref": "#/$defs/OperationId"
+        }
+      },
+      "required": [
+        "tab_id"
+      ]
+    },
+    "ToolCall": {
+      "type": "object",
+      "properties": {
+        "arguments": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "arguments"
+      ]
+    },
+    "ToolCatalog": {
+      "type": "object",
+      "properties": {
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolView"
+          }
+        }
+      },
+      "required": [
+        "tools"
+      ]
+    },
+    "ToolFailure": {
+      "description": "Stable, client-safe details of a rejected operation.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "field_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "link": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "required_permission": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Permission"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retry_after_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ]
+    },
+    "ToolResult": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "result": true
+          },
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ToolFailure"
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "ToolView": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "input_schema": true,
+        "name": {
+          "type": "string"
+        },
+        "output_schema": true
+      },
+      "required": [
+        "name",
+        "description",
+        "input_schema",
+        "output_schema"
+      ]
+    },
+    "TransferDirection": {
+      "type": "string",
+      "enum": [
+        "download",
+        "upload"
+      ]
+    },
+    "TransferPermit": {
+      "description": "The bridge keeps the transfer capability in memory and out of model results.",
+      "type": "object",
+      "properties": {
+        "direction": {
+          "$ref": "#/$defs/TransferDirection"
+        },
+        "expires_in_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_bytes": {
+          "$ref": "#/$defs/Counter"
+        },
+        "permit": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "direction",
+        "permit",
+        "expires_in_seconds",
+        "max_bytes"
+      ]
+    },
+    "TransferRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "direction": {
+              "type": "string",
+              "const": "download"
+            },
+            "selection": {
+              "$ref": "#/$defs/ResearchExportRequest"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "direction",
+            "selection"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bytes": {
+              "$ref": "#/$defs/Counter"
+            },
+            "direction": {
+              "type": "string",
+              "const": "upload"
+            },
+            "expected_revision": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "format": {
+              "$ref": "#/$defs/ResearchFileFormat"
+            },
+            "mode": {
+              "$ref": "#/$defs/ImportMode"
+            },
+            "provenance": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ImportProvenance"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "result_id": {
+              "$ref": "#/$defs/OperationId"
+            },
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DataSchema"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{42}[AEIMQUYcgkosw048]$"
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ResearchRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "direction",
+            "result_id",
+            "sha256",
+            "bytes",
+            "format",
+            "expected_revision",
+            "title",
+            "mode"
+          ]
+        }
+      ]
+    },
+    "TurnFragment": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "$ref": "#/$defs/Counter"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "text"
+      ]
+    },
+    "TurnOutcome": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "interrupted",
+        "failed",
+        "outcome_unknown"
+      ]
+    },
+    "TurnPayload": {
+      "type": "object",
+      "properties": {
+        "draft": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatDraft"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatReference"
+          },
+          "maxItems": 16
+        },
+        "text": {
+          "type": "string"
+        },
+        "upload_result": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "references"
+      ]
+    },
+    "TurnResult": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/TurnOutcome"
+        },
+        "results": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ResultLink"
+          }
+        },
+        "steps": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ChatStep"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "text"
+      ]
+    },
+    "ValueType": {
+      "type": "string",
+      "enum": [
+        "text",
+        "date",
+        "timestamp",
+        "address",
+        "mint",
+        "bool",
+        "address_group",
+        "string_list",
+        "int64",
+        "u_int64",
+        "decimal",
+        "float64"
+      ]
+    },
+    "VersionSelector": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "latest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "version"
+          ]
+        }
+      ]
+    }
+  }
+}

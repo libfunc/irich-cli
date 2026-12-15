@@ -123,6 +123,8 @@ pub struct SessionRecord {
     pub attachment: Option<AttachSpec>,
     #[serde(default)]
     pub offer_id: Option<String>,
+    #[serde(default)]
+    pub resume_thread: Option<String>,
     pub stage: Stage,
     #[serde(default)]
     pub starting_worker: Option<ProcessIdentity>,

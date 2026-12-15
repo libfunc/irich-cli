@@ -174,3 +174,482 @@ impl SessionRecord {
         Ok(())
     }
 }
+
+use super::{
+    client::{Address, Frame, Pending, RelayBinding},
+    config::StateDir,
+    journal,
+    session::SessionCommand,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct RelayJournal {
+    #[serde(skip)]
+    pub(super) path: std::path::PathBuf,
+    #[serde(skip)]
+    pub(super) intact: bool,
+    pub(super) device: String,
+    pub(super) sessions: BTreeMap<String, RelaySession>,
+    pub(super) commands: BTreeMap<String, CommandAddress>,
+    pub(super) outbox: Vec<Outgoing>,
+    #[serde(default)]
+    pub(super) agents: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct RelaySession {
+    pub(super) address: Address,
+    pub(super) agent_id: String,
+    pub(super) source_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CommandAddress {
+    #[serde(flatten)]
+    pub(super) address: Address,
+    pub(super) kind: String,
+    pub(super) source_id: String,
+    pub(super) turn_id: Option<String>,
+    pub(super) request_id: Option<String>,
+}
+
+impl CommandAddress {
+    pub(super) fn matches(&self, pending: &Pending) -> bool {
+        self.address == pending.address
+            && self.kind == pending.kind
+            && self.source_id == pending.source_id
+            && self.turn_id == pending.turn_id
+            && self.request_id == pending.request_id
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Outgoing {
+    pub(super) frame: Frame,
+    pub(super) position: Option<u64>,
+}
+
+impl RelayJournal {
+    pub fn open(state: &StateDir, device: &str) -> Result<Self> {
+        let path = state.root.join("relay.json");
+        let old: Option<Self> = journal::read_optional(&path)?;
+        if let Some(mut old) = old
+            && old.device == device
+        {
+            old.path = path;
+            old.intact = true;
+            return Ok(old);
+        }
+        Ok(Self {
+            path,
+            intact: false,
+            device: device.to_owned(),
+            sessions: BTreeMap::new(),
+            commands: BTreeMap::new(),
+            outbox: Vec::new(),
+            agents: BTreeMap::new(),
+        })
+    }
+
+    pub(super) fn save(&self) -> Result<()> {
+        journal::save(&self.path, self)
+    }
+
+    pub fn initialize(state: &StateDir, device: &str) -> Result<()> {
+        Self::open(state, device)?.save()
+    }
+
+    pub(super) fn current_turn_revision(&self, turn: &str, address: &Address) -> bool {
+        self.commands
+            .get(&command_key(&address.session_id, turn))
+            .is_some_and(|command| command.kind == "turn" && command.address == *address)
+    }
+
+    pub(super) fn scoped_record(
+        &self,
+        state: &StateDir,
+        binding: &RelayBinding,
+    ) -> Option<SessionRecord> {
+        let saved = self.sessions.get(&binding.address.session_id)?;
+        let record = state.record(&binding.address.session_id).ok()?;
+        (saved.same_source(binding) && saved.exact(&record, &self.device)).then_some(record)
+    }
+
+    pub fn revoke(&self, state: &StateDir, device: &str) {
+        for session in self.sessions.values() {
+            if let Ok(host) = state.delivery_host(&session.address.session_id)
+                && session.exact(&host.record, device)
+                && let Ok(id) = journal::random_id()
+            {
+                let _ = host.dispatch(SessionCommand::Revoke { id });
+            }
+        }
+    }
+
+    pub(super) fn enqueue(&mut self, output: Outgoing) -> Result<()> {
+        self.outbox.push(output);
+        self.save()
+    }
+
+    pub(super) fn receipt(&mut self, state: &StateDir, frame: &Frame) -> Result<()> {
+        if frame.address.is_some() || frame.turn_id.is_some() || frame.request_id.is_some() {
+            return Err(Error::protocol("The relay receipt has an invalid address."));
+        }
+        let id = frame.payload["id"]
+            .as_str()
+            .ok_or_else(|| Error::protocol("Invalid event receipt."))?;
+        let Some(index) = self.outbox.iter().position(|entry| entry.frame.id == id) else {
+            return Ok(());
+        };
+        let entry = &self.outbox[index];
+        if let Some(position) = entry.position {
+            let address = entry
+                .frame
+                .address
+                .as_ref()
+                .expect("position requires a session");
+            let session = self
+                .sessions
+                .get(&address.session_id)
+                .ok_or_else(|| Error::local("The delivery session was lost."))?;
+            let mut host = state.delivery_host(&address.session_id)?;
+            if !session.exact(&host.record, &self.device) {
+                return Err(Error::protocol("The acknowledged local session changed."));
+            }
+            host.acknowledge(position)?;
+        }
+        self.outbox.remove(index);
+        self.save()
+    }
+
+    pub(super) fn reject(&mut self, state: &StateDir, frame: &Frame) -> Result<()> {
+        let Some(index) = self
+            .outbox
+            .iter()
+            .position(|entry| entry.frame.id == frame.id)
+        else {
+            return Ok(());
+        };
+        let entry = &self.outbox[index];
+        // An explicit terminal rejection retires this projection. Never retry
+        // the native effect or emit the same old data under a newer grant.
+        if let Some(position) = entry.position
+            && let Some(address) = entry.frame.address.as_ref()
+            && let Some(session) = self.sessions.get(&address.session_id)
+            && let Ok(mut host) = state.delivery_host(&address.session_id)
+            && session.exact(&host.record, &self.device)
+        {
+            host.acknowledge(position)?;
+        }
+        self.outbox.remove(index);
+        self.save()
+    }
+
+    pub(super) fn project_spool(
+        &mut self,
+        state: &StateDir,
+        bindings: &[RelayBinding],
+    ) -> Result<Vec<Frame>> {
+        let mut frames = Vec::new();
+        for session in self.sessions.values().cloned().collect::<Vec<_>>() {
+            let candidates = |entry: &Outgoing| {
+                entry
+                    .frame
+                    .address
+                    .as_ref()
+                    .is_some_and(|address| address.session_id == session.address.session_id)
+            };
+            if self.outbox.iter().any(candidates) {
+                continue;
+            }
+            let Some(current) = bindings.iter().find(|binding| session.same_source(binding)) else {
+                continue;
+            };
+            let Ok(mut host) = state.delivery_host(&session.address.session_id) else {
+                continue;
+            };
+            if !session.exact(&host.record, &self.device) {
+                continue;
+            }
+            for Delivery { position, event } in
+                host.poll_deliveries(Duration::ZERO).unwrap_or_default()
+            {
+                if let Some(frame) = project(&self.commands, current, &event, &state.root)? {
+                    self.enqueue(Outgoing {
+                        frame: frame.clone(),
+                        position: Some(position),
+                    })?;
+                    frames.push(frame);
+                    break;
+                }
+                host.acknowledge(position)?;
+            }
+        }
+        Ok(frames)
+    }
+}
+
+impl RelaySession {
+    pub(super) fn exact(&self, record: &SessionRecord, device: &str) -> bool {
+        record.binding.device_id == device
+            && record.binding.agent_id == self.agent_id
+            && record.binding.session_id == self.address.session_id
+            && record.binding.chat_id == self.address.chat_id
+            && record.binding.generation.to_string() == self.address.generation
+    }
+
+    pub(super) fn same_source(&self, current: &RelayBinding) -> bool {
+        self.address.session_id == current.address.session_id
+            && self.address.chat_id == current.address.chat_id
+            && self.address.generation == current.address.generation
+            && self.agent_id == current.agent_id
+            && self.source_id == current.source_id
+    }
+}
+
+pub(super) fn command_key(session: &str, command: &str) -> String {
+    format!("{session}.{command}")
+}
+
+pub(super) fn addressed(
+    address: &Address,
+    turn: Option<&str>,
+    request: Option<&str>,
+    kind: &str,
+    payload: Value,
+) -> Result<Frame> {
+    let mut frame = Frame::new(kind, payload)?;
+    frame.address = Some(address.clone());
+    frame.turn_id = turn.map(str::to_owned);
+    frame.request_id = request.map(str::to_owned);
+    Ok(frame)
+}
+
+fn project(
+    commands: &BTreeMap<String, CommandAddress>,
+    current: &RelayBinding,
+    event: &SessionEvent,
+    root: &Path,
+) -> Result<Option<Frame>> {
+    let stage = |id: &str, status: &str| -> Result<Option<Frame>> {
+        commands
+            .get(&command_key(&current.address.session_id, id))
+            .map(|saved| {
+                addressed(
+                    &saved.address,
+                    saved.turn_id.as_deref(),
+                    None,
+                    "command_stage",
+                    json!({"command_id":id,"stage":status}),
+                )
+            })
+            .transpose()
+    };
+    let status = |status: &str| {
+        addressed(
+            &current.address,
+            None,
+            None,
+            "session_state",
+            json!({"source_id":current.source_id,"status":status}),
+        )
+        .map(Some)
+    };
+    let turn_result = |id: &str, turn: Option<&str>, outcome: Value, text: &str| {
+        commands
+            .get(&command_key(&current.address.session_id, id))
+            .map(|saved| {
+                let turn = turn.or(saved.turn_id.as_deref());
+                let results = turn
+                    .map(|turn| super::tools::result_links(root, &saved.address, turn))
+                    .transpose()?
+                    .unwrap_or_default();
+                addressed(
+                    &saved.address,
+                    turn,
+                    None,
+                    "turn_result",
+                    json!({"outcome":outcome,"text":text,"steps":[],"results":results}),
+                )
+            })
+            .transpose()
+    };
+    match event {
+        SessionEvent::Accepted { .. } => Ok(None),
+        SessionEvent::Started { id, .. } => stage(id, "started"),
+        SessionEvent::Completed {
+            id,
+            turn_id,
+            text,
+            status,
+            ..
+        } => turn_result(id, Some(turn_id), json!(status), text),
+        SessionEvent::Busy { id } => turn_result(
+            id,
+            None,
+            json!("failed"),
+            "The selected local conversation is busy.",
+        ),
+        SessionEvent::OutcomeUnknown { id } => turn_result(id, None, json!("outcome_unknown"), ""),
+        SessionEvent::ApprovalRequested { turn_id, prompt } => {
+            if current.turn_id.as_deref() != Some(turn_id) {
+                return Ok(None);
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let seconds = prompt.expires_at.saturating_sub(now);
+            if seconds == 0 {
+                return Ok(None);
+            }
+            addressed(&current.address, Some(turn_id), Some(&prompt.request_id), "approval_requested", json!({
+                "request_fingerprint":prompt.request_fingerprint,"action":prompt.action,"scope":prompt.scope,"expires_in_seconds":seconds
+            })).map(Some)
+        }
+        SessionEvent::ApprovalResolved {
+            turn_id,
+            request_id,
+            request_fingerprint,
+            status,
+        } => addressed(
+            &current.address,
+            Some(turn_id),
+            Some(request_id),
+            "approval_resolved",
+            json!({"request_fingerprint":request_fingerprint,"status":status}),
+        )
+        .map(Some),
+        SessionEvent::ReconnectRequired | SessionEvent::StopFailed { .. } => {
+            status("reconnect_required")
+        }
+        SessionEvent::Stopped => status("stopped"),
+        SessionEvent::Disconnected => Ok(None),
+        SessionEvent::CompletedReceipt { .. }
+        | SessionEvent::DeliveryPaused
+        | SessionEvent::Revoked
+        | SessionEvent::ContinueInTerminal { .. } => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::super::client::BridgeClient;
+    use super::super::pair::DeviceIdentity;
+    use super::*;
+    use crate::auth::Profile;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use tungstenite::{Message, WebSocket};
+
+    fn read(socket: &mut WebSocket<TcpStream>) -> Value {
+        let message = socket.read().unwrap();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    fn write(socket: &mut WebSocket<TcpStream>, id: &str, kind: &str, payload: Value) {
+        socket
+            .send(Message::text(
+                json!({"major":1,"minor":0,"id":id,"type":kind,"payload":payload}).to_string(),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn unacknowledged_events_replay_with_the_same_identity() {
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::fixture(
+            &format!("http://{}", origin.local_addr().unwrap()),
+            directory.path().to_owned(),
+        );
+        let state = StateDir::open(&profile).unwrap();
+        let secret = "synthetic-private-bearer";
+        let identity = DeviceIdentity {
+            id: journal::random_id().unwrap(),
+            secret: secret.to_owned(),
+        };
+        let client = BridgeClient::new(&profile, &state, None).unwrap();
+        let mut relay = RelayJournal::open(&state, &identity.id).unwrap();
+        let example: Value =
+            serde_json::from_str(include_str!("../../contracts/connected/examples.json")).unwrap();
+        let durable: Frame = serde_json::from_value(example["command_stage"].clone()).unwrap();
+        relay
+            .enqueue(Outgoing {
+                frame: durable.clone(),
+                position: None,
+            })
+            .unwrap();
+
+        let thread = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (stream, _) = origin.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut ws = tungstenite::accept_hdr(
+                    stream,
+                    |request: &tungstenite::handshake::server::Request,
+                     response: tungstenite::handshake::server::Response| {
+                        assert_eq!(request.uri().path(), "/api/connected/bridge");
+                        assert!(request.uri().query().is_none());
+                        assert!(request.headers().get("Origin").is_none());
+                        assert_eq!(
+                            request.headers()["Authorization"],
+                            "Bearer synthetic-private-bearer"
+                        );
+                        Ok(response)
+                    },
+                )
+                .unwrap();
+                let hello = read(&mut ws);
+                assert_eq!(hello["type"], "bridge_hello");
+                let hello_id = hello["id"].as_str().unwrap();
+                let binding = example["bridge_welcome"]["payload"]["bindings"][0].clone();
+                let pending = example["bridge_welcome"]["payload"]["pending"][0].clone();
+                write(
+                    &mut ws,
+                    hello_id,
+                    "bridge_welcome",
+                    json!({"bindings":[binding],"pending":[pending]}),
+                );
+                let replay = read(&mut ws);
+                assert_eq!(replay, example["command_stage"]);
+                assert!(!replay.to_string().contains(secret));
+                let reconcile = read(&mut ws);
+                assert_eq!(reconcile["type"], "bridge_reconcile");
+                assert_eq!(
+                    reconcile["payload"]["commands"][0]["disposition"],
+                    "retained"
+                );
+                if attempt == 0 {
+                    continue;
+                } // close before acknowledgement
+                let id = reconcile["id"].as_str().unwrap();
+                write(
+                    &mut ws,
+                    id,
+                    "event_receipt",
+                    json!({"id":replay["id"],"replay":true}),
+                );
+                write(&mut ws, id, "bridge_ready", json!({}));
+                write(
+                    &mut ws,
+                    id,
+                    "error",
+                    json!({"code":"connected_disabled","message":"disabled"}),
+                );
+            }
+        });
+        let error = client.run(identity).unwrap_err();
+        assert_eq!(error.code(), "connected_disabled");
+        thread.join().unwrap();
+        let persisted: RelayJournal = journal::read_optional(&relay.path).unwrap().unwrap();
+        assert!(persisted.outbox.is_empty());
+    }
+}
