@@ -629,9 +629,15 @@ mod codex {
     fn exclusive_recovery_refuses_live_native_policy_overrides() {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
+        let runtime = tempfile::Builder::new()
+            .prefix("irich-")
+            .tempdir_in("/tmp")
+            .unwrap();
         let app = App::spawn(ReplyMode::OverriddenPolicy);
+        let locator = runtime.path().join("codex.sock");
+        std::os::unix::fs::symlink(&app.socket, &locator).unwrap();
         add(config.path(), workspace.path(), &app.home);
-        let offer = success(share(config.path(), &app.socket, REQUESTED));
+        let offer = success(share(config.path(), &locator, REQUESTED));
         let attached = success(
             bridge(config.path())
                 .args(["connect", offer["id"].as_str().unwrap()])
@@ -685,6 +691,14 @@ mod codex {
         );
         assert_eq!(record(&path)["stage"], "reconnect_required");
         let calls = app.calls.lock().unwrap();
+        let config_read = calls[baseline..]
+            .iter()
+            .find(|request| request["method"] == "config/read")
+            .unwrap();
+        assert_eq!(
+            config_read["params"]["cwd"],
+            json!(runtime.path().canonicalize().unwrap())
+        );
         let reads: Vec<_> = calls[baseline..]
             .iter()
             .filter(|request| request["method"] == "thread/resume")

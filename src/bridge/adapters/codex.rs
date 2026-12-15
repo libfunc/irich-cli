@@ -363,7 +363,16 @@ impl Adapter for Codex {
             if !managed || source.tools.is_none() {
                 return Err(unavailable());
             }
-            let cwd = source.socket.path.parent().ok_or_else(unavailable)?;
+            // The verified locator is created in the managed runtime. Codex can
+            // place the physical socket in a separate daemon directory.
+            let cwd = source
+                .socket
+                .locator
+                .parent()
+                .ok_or_else(unavailable)?
+                .canonicalize()
+                .map_err(|_| unavailable())?;
+            let cwd = cwd.as_path();
             let policy = Policy::new(&spec.agent, &[cwd])?;
             policy.verify_only(&mut rpc, cwd)?;
             // Resuming a verified *loaded* thread without overrides returns
