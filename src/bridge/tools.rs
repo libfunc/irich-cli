@@ -282,28 +282,30 @@ impl BridgeTools {
                 let _ = send(&mut stream, &value);
             }
             Ok(Plan::Relay { frame, response }) => {
-                let key = frame
-                    .request_id
-                    .clone()
-                    .expect("RPC requests have a correlation ID");
                 socket.send(&frame)?;
-                self.waiting.insert(
-                    key,
-                    Waiting {
-                        address: frame.address.expect("RPC requests have an address"),
-                        turn: frame.turn_id,
-                        stream,
-                        expires: Instant::now() + TIMEOUT,
-                        frame_id: frame.id,
-                        response,
-                    },
-                );
+                self.wait_for(*frame, response, stream);
             }
             Err(error) => {
                 let _ = send(&mut stream, &tool_error(error.code()));
             }
         }
         Ok(())
+    }
+
+    fn wait_for(&mut self, frame: Frame, response: Response, stream: UnixStream) {
+        self.waiting.insert(
+            frame
+                .request_id
+                .expect("RPC requests have a correlation ID"),
+            Waiting {
+                address: frame.address.expect("RPC requests have an address"),
+                turn: frame.turn_id,
+                stream,
+                expires: Instant::now() + TIMEOUT,
+                frame_id: frame.id,
+                response,
+            },
+        );
     }
 
     fn plan(
@@ -426,44 +428,54 @@ impl BridgeTools {
                     .iter()
                     .all(|need| binding.permissions.iter().any(|actual| actual == need)) =>
             {
-                let intent: Option<TurnIntent> =
-                    journal::read_optional(&self.state.root.join("intent").join(&turn.session))?;
-                let consent =
-                    intent.is_some_and(|intent| intent.turn == turn.turn && intent.upload);
-                let title = args["title"]
-                    .as_str()
-                    .filter(|title| {
-                        !title.trim().is_empty()
-                            && title.len() <= 128
-                            && !title.chars().any(char::is_control)
-                    })
-                    .ok_or_else(unavailable)?;
-                let (output, file) =
-                    self.outputs
-                        .authorize_upload(&turn, consent, args["result_id"].as_str())?;
-                let mut payload = output.metadata();
-                if let Some(exports) = self.outputs.provenance_for(&output) {
-                    payload["provenance"] = json!({"source":"Local calculation","exports":exports});
-                }
-                payload["direction"] = json!("upload");
-                payload["title"] = json!(title);
-                payload["expected_revision"] =
-                    args.get("expected_revision").cloned().unwrap_or(json!(0));
-                payload["mode"] = args.get("mode").cloned().unwrap_or(json!("create"));
-                for field in ["target", "schema"] {
-                    if let Some(value) = args.get(field) {
-                        payload[field] = value.clone();
-                    }
-                }
-                rpc(
-                    binding,
-                    "transfer_request",
-                    payload,
-                    Response::Upload { output, file },
-                )
+                self.prepare_upload(binding, &turn, args)
             }
             _ => Err(unavailable()),
         }
+    }
+
+    fn prepare_upload(&self, binding: &RelayBinding, turn: &TurnKey, args: &Value) -> Result<Plan> {
+        let intent: Option<TurnIntent> =
+            journal::read_optional(&self.state.root.join("intent").join(&turn.session))?;
+        let consent = intent.is_some_and(|intent| intent.turn == turn.turn && intent.upload);
+        let title = args["title"]
+            .as_str()
+            .filter(|title| {
+                !title.trim().is_empty()
+                    && title.len() <= 128
+                    && !title.chars().any(char::is_control)
+            })
+            .ok_or_else(unavailable)?;
+        let (output, file) =
+            self.outputs
+                .authorize_upload(turn, consent, args["result_id"].as_str())?;
+        // Only one permit request for a result can be in flight. A
+        // rejected, expired or revoked request drops its reservation.
+        if self.waiting.values().any(|entry| {
+            matches!(&entry.response,
+                    Response::Upload { output: pending, .. } if pending.same_result(&output))
+        }) {
+            return Err(unavailable());
+        }
+        let mut payload = output.metadata();
+        if let Some(exports) = self.outputs.provenance_for(&output) {
+            payload["provenance"] = json!({"source":"Local calculation","exports":exports});
+        }
+        payload["direction"] = json!("upload");
+        payload["title"] = json!(title);
+        payload["expected_revision"] = args.get("expected_revision").cloned().unwrap_or(json!(0));
+        payload["mode"] = args.get("mode").cloned().unwrap_or(json!("create"));
+        for field in ["target", "schema"] {
+            if let Some(value) = args.get(field) {
+                payload[field] = value.clone();
+            }
+        }
+        rpc(
+            binding,
+            "transfer_request",
+            payload,
+            Response::Upload { output, file },
+        )
     }
 
     pub fn receive(&mut self, frame: Frame, bindings: &[RelayBinding]) {
@@ -579,6 +591,14 @@ impl BridgeTools {
                     let _ = send(&mut stream, &tool_error("outcome_unknown"));
                     return;
                 };
+                if let Response::Upload { output, .. } = &transfer
+                    && let Err(error) = permit
+                        .check_upload(output)
+                        .and_then(|()| self.outputs.start_upload(output))
+                {
+                    let _ = send(&mut stream, &tool_error(error.code()));
+                    return;
+                }
                 let active = Arc::new(AtomicBool::new(true));
                 self.transfers
                     .retain(|(_, _, permit)| permit.load(Ordering::Acquire));
@@ -916,4 +936,193 @@ pub(super) fn result_links(root: &Path, address: &Address, turn: &str) -> Result
         .filter(|entry| entry["address"] == expected)
         .map(|entry| entry["link"].clone())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::Profile;
+    use std::net::TcpListener;
+
+    fn reserve(
+        tools: &mut BridgeTools,
+        binding: &RelayBinding,
+        key: &TurnKey,
+    ) -> (Frame, UnixStream) {
+        let Plan::Relay { frame, response } = tools
+            .prepare_upload(binding, key, &json!({"title":"Test"}))
+            .unwrap()
+        else {
+            panic!("upload must request a permit")
+        };
+        let (model, broker) = UnixStream::pair().unwrap();
+        model
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        tools.wait_for((*frame).clone(), response, broker);
+        (*frame, model)
+    }
+
+    fn permit(binding: &RelayBinding, request: &Frame) -> Frame {
+        addressed(
+            &binding.address,
+            binding.turn_id.as_deref(),
+            request.request_id.as_deref(),
+            "transfer_permit",
+            json!({
+                "direction":"upload", "permit":"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio",
+                "expires_in_seconds":30, "max_bytes":"1024"
+            }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rejected_permits_release_the_output_but_a_lost_http_receipt_does_not() {
+        let evidence = tempfile::tempdir().unwrap();
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let profile = Profile::fixture(
+            &format!("http://{}", origin.local_addr().unwrap()),
+            evidence.path().to_owned(),
+        );
+        let state = crate::bridge::config::StateDir::open(&profile).unwrap();
+        let identity = DeviceIdentity {
+            id: journal::random_id().unwrap(),
+            secret: "test-bearer".to_owned(),
+        };
+        let client = BridgeClient::new(&profile, &state, None).unwrap();
+        let mut bridge = BridgeTools::new(&client, &identity).unwrap();
+        let examples: Value =
+            serde_json::from_str(include_str!("../../contracts/connected/examples.json")).unwrap();
+        let mut binding: RelayBinding =
+            serde_json::from_value(examples["bridge_welcome"]["payload"]["bindings"][0].clone())
+                .unwrap();
+        binding.permissions = vec!["datasets.read".to_owned(), "datasets.write".to_owned()];
+        let key = TurnKey {
+            chat: binding.address.chat_id.clone(),
+            session: binding.address.session_id.clone(),
+            generation: binding.address.generation.clone(),
+            revision: binding.address.revision.clone(),
+            turn: binding.turn_id.clone().unwrap(),
+        };
+        record_turn(&state.root, &key.session, &key.turn, true).unwrap();
+        let register = |tools: &mut BridgeTools| {
+            let allocated = tools
+                .outputs
+                .allocate(&key, evidence.path(), "csv")
+                .unwrap();
+            fs::write(
+                allocated["path"].as_str().unwrap(),
+                b"asset,price\nSOL,100\n",
+            )
+            .unwrap();
+            tools
+                .outputs
+                .register_allocated(&key, allocated["allocation_id"].as_str().unwrap())
+                .unwrap()
+        };
+        let first = register(&mut bridge);
+        let (refused, model) = reserve(&mut bridge, &binding, &key);
+        assert!(
+            bridge
+                .prepare_upload(&binding, &key, &json!({"title":"Duplicate"}))
+                .is_err()
+        );
+        let mut foreign = binding.clone();
+        foreign.address.chat_id = journal::random_id().unwrap();
+        bridge.receive(permit(&foreign, &refused), std::slice::from_ref(&binding));
+        assert!(
+            bridge
+                .waiting
+                .contains_key(refused.request_id.as_ref().unwrap())
+        );
+        let foreign_key = TurnKey {
+            chat: foreign.address.chat_id,
+            ..key.clone()
+        };
+        assert!(bridge.outputs.open_verified(&foreign_key, &first).is_err());
+        let mut rejection = addressed(
+            &binding.address,
+            binding.turn_id.as_deref(),
+            refused.request_id.as_deref(),
+            "error",
+            json!({"code":"invalid_request","message":"Invalid import preflight"}),
+        )
+        .unwrap();
+        rejection.id = refused.id;
+        bridge.receive(rejection, std::slice::from_ref(&binding));
+        assert_eq!(
+            read::<Value>(&mut BufReader::new(model)).unwrap()["error"]["code"],
+            "invalid_request"
+        );
+
+        let (retry, model) = reserve(&mut bridge, &binding, &key);
+        assert_ne!(refused.request_id, retry.request_id);
+        let http = thread::spawn(move || {
+            let (socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(socket);
+            let mut first = String::new();
+            request.read_line(&mut first).unwrap();
+            assert!(first.starts_with("POST /api/connected/transfers HTTP/1.1"));
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                headers.push_str(&line.to_ascii_lowercase());
+            }
+            assert!(headers.contains("authorization: bearer test-bearer"));
+            assert!(
+                headers.contains("x-irich-transfer: kioqkioqkioqkioqkioqkioqkioqkioqkioqkioqkio")
+            );
+            let mut body = [0u8; 20];
+            request.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"asset,price\nSOL,100\n");
+            // Close after reading the body to simulate losing its receipt.
+        });
+        bridge.receive(permit(&binding, &retry), std::slice::from_ref(&binding));
+        assert_eq!(
+            read::<Value>(&mut BufReader::new(model)).unwrap()["error"]["code"],
+            "outcome_unknown"
+        );
+        http.join().unwrap();
+        drop(bridge);
+
+        let mut bridge = BridgeTools::new(&client, &identity).unwrap();
+        assert!(
+            bridge
+                .prepare_upload(&binding, &key, &json!({"title":"Already attempted"}))
+                .is_err()
+        );
+        let second = register(&mut bridge);
+        let (revoked, model) = reserve(&mut bridge, &binding, &key);
+        bridge.set_bindings(&[]);
+        assert_eq!(
+            read::<Value>(&mut BufReader::new(model)).unwrap()["error"]["code"],
+            "grant_changed"
+        );
+        bridge.receive(permit(&binding, &revoked), &[]);
+        assert!(
+            bridge
+                .outputs
+                .authorize_upload(&key, true, second.metadata()["result_id"].as_str())
+                .is_ok()
+        );
+        let revised = TurnKey {
+            revision: "2".to_owned(),
+            ..key
+        };
+        assert!(
+            bridge
+                .outputs
+                .authorize_upload(&revised, true, None)
+                .is_err()
+        );
+    }
 }

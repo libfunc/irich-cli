@@ -105,7 +105,7 @@ irich --profile research bridge service status
 irich --profile research bridge service disable
 ```
 
-The status reports the LaunchAgent or systemd user unit path. On macOS use the signed-in user's graphical login session. On a Linux VPS, the system needs an available user systemd manager. Continued service after logout depends on the host's user manager and login settings. Check the unit with `journalctl --user -u UNIT` on Linux or the reported label with `launchctl print gui/$(id -u)/LABEL` on macOS. The service inherits the selected explicit origin, profile, configuration directory and optional CA location.
+The status reports the LaunchAgent or systemd user unit path. On macOS use the signed-in user's graphical login session. On a Linux VPS, the system needs an available user systemd manager. Continued service after logout depends on the host's user manager and login settings. The Linux unit stops only the relay process, so a restart can reconnect to detached session workers and terminals. Use `bridge stop SESSION_ID` to stop a managed session explicitly. Check the unit with `journalctl --user -u UNIT` on Linux or the reported label with `launchctl print gui/$(id -u)/LABEL` on macOS. The service inherits the selected explicit origin, profile, configuration directory and optional CA location.
 
 Revoke the device in **Account → Devices & agents** to end its server authorization. Use `bridge unpair` after stopping `bridge run` and disabling any installed startup service to remove its local credential. Local sessions can still be opened in their original terminals as allowed by each harness.
 

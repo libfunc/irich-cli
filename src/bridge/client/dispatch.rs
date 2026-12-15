@@ -73,42 +73,58 @@ pub(in crate::bridge) fn drive(
             entry.frame.payload["command_id"] == item.id
                 && entry.frame.address.as_ref() == Some(&item.address)
         });
-        if proven && retention && item.kind == "start_session" {
-            queued |= journal.outbox.iter().any(|entry| {
+        if item.kind == "start_session" {
+            // A transport receipt alone cannot prove that a native launch exists.
+            // Existing journaled workers keep their claim while completing startup.
+            queued = journal.outbox.iter().any(|entry| {
                 entry.frame.kind == "session_state"
                     && entry.frame.address.as_ref() == Some(&item.address)
             });
             if !queued
-                && client
-                    .state
-                    .record(&item.address.session_id)
-                    .is_ok_and(|record| {
-                        record.stage == Stage::Ready
-                            && record
-                                .source
-                                .as_ref()
-                                .is_some_and(|source| source.process.is_live())
-                            && record
-                                .control
-                                .as_ref()
-                                .is_some_and(|control| control.process.is_live())
-                            && client.state.agent_is_current(&record.agent)
-                    })
+                && proven
+                && retention
+                && let Some(session) = source.as_ref()
             {
-                let ready = addressed(
-                    &item.address,
-                    None,
-                    None,
-                    "session_state",
-                    json!({"source_id":item.source_id,"status":"ready"}),
-                )?;
-                journal.enqueue(Outgoing {
-                    frame: ready.clone(),
-                    position: None,
-                })?;
-                socket.send(&ready)?;
+                if let Some(status) = opening_status(client.state, &journal.device, session) {
+                    let frame = opening_frame(session, status)?;
+                    journal.enqueue(Outgoing {
+                        frame: frame.clone(),
+                        position: None,
+                    })?;
+                    socket.send(&frame)?;
+                }
                 queued = true;
             }
+        }
+        if proven
+            && retention
+            && matches!(item.kind.as_str(), "interrupt" | "approval_decision")
+            && !journal.outbox.iter().any(|entry| {
+                entry.frame.address.as_ref() == Some(&item.address)
+                    && entry.frame.payload["command_id"] == item.id
+                    && entry.frame.payload["stage"] == "continue_in_terminal"
+            })
+            && client
+                .state
+                .record(&item.address.session_id)
+                .is_ok_and(|record| {
+                    record.command_outcomes.get(&item.id)
+                        == Some(&journal::RecordedOutcome::ContinueInTerminal)
+                })
+        {
+            let outcome = addressed(
+                &item.address,
+                item.turn_id.as_deref(),
+                item.request_id.as_deref(),
+                "command_stage",
+                json!({"command_id":item.id,"stage":"continue_in_terminal"}),
+            )?;
+            journal.enqueue(Outgoing {
+                frame: outcome.clone(),
+                position: None,
+            })?;
+            socket.send(&outcome)?;
+            queued = true;
         }
         dispositions.push(json!({
             "id": item.id, "session_id":item.address.session_id, "generation":item.address.generation,
@@ -165,7 +181,9 @@ pub(in crate::bridge) fn drive(
             continue;
         };
         match frame.kind.as_str() {
-            "event_receipt" => journal.receipt(client.state, &frame)?,
+            "event_receipt" => {
+                accept_receipt(client.state, journal, &frame, &mut bindings)?;
+            }
             "bridge_ready" if frame.address.is_none() => break,
             "error"
                 if journal
@@ -241,6 +259,37 @@ pub(in crate::bridge) fn drive(
                 tools.set_bindings(&bindings);
             }
         }
+        for session in bindings
+            .iter()
+            .filter(|binding| binding.status == "starting")
+            .filter_map(|binding| {
+                journal
+                    .sessions
+                    .get(&binding.address.session_id)
+                    .filter(|session| {
+                        session.same_source(binding) && session.address == binding.address
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if jobs.contains(&session.address.session_id)
+                || journal.outbox.iter().any(|entry| {
+                    entry.frame.kind == "session_state"
+                        && entry.frame.address.as_ref() == Some(&session.address)
+                })
+            {
+                continue;
+            }
+            if let Some(status) = opening_status(client.state, &journal.device, &session) {
+                let frame = opening_frame(&session, status)?;
+                journal.enqueue(Outgoing {
+                    frame: frame.clone(),
+                    position: None,
+                })?;
+                socket.send(&frame)?;
+            }
+        }
         for frame in journal.project_spool(client.state, &bindings)? {
             socket.send(&frame)?;
         }
@@ -250,21 +299,9 @@ pub(in crate::bridge) fn drive(
         };
         match frame.kind.as_str() {
             "event_receipt" => {
-                if let Some(delivery) = journal
-                    .outbox
-                    .iter()
-                    .find(|entry| frame.payload["id"] == entry.frame.id)
-                    && let Some(address) = &delivery.frame.address
-                    && let Some(binding) = bindings
-                        .iter_mut()
-                        .find(|binding| binding.address == *address)
-                    && delivery.frame.kind == "turn_result"
-                    && binding.turn_id == delivery.frame.turn_id
-                {
-                    binding.turn_id = None;
+                if accept_receipt(client.state, journal, &frame, &mut bindings)? {
                     tools.set_bindings(&bindings);
                 }
-                journal.receipt(client.state, &frame)?;
             }
             "bridge_bindings" => {
                 #[derive(Deserialize)]
@@ -331,6 +368,77 @@ pub(in crate::bridge) fn drive(
             _ => {}
         }
     }
+}
+
+fn accept_receipt(
+    state: &StateDir,
+    journal: &mut RelayJournal,
+    receipt: &Frame,
+    bindings: &mut [RelayBinding],
+) -> Result<bool> {
+    let change = journal
+        .outbox
+        .iter()
+        .find(|entry| receipt.payload["id"] == entry.frame.id)
+        .map(|entry| entry.frame.clone());
+    journal.receipt(state, receipt)?;
+    let Some(frame) = change else {
+        return Ok(false);
+    };
+    let Some(binding) = bindings
+        .iter_mut()
+        .find(|binding| Some(&binding.address) == frame.address.as_ref())
+    else {
+        return Ok(false);
+    };
+    match frame.kind.as_str() {
+        "turn_result" if binding.turn_id == frame.turn_id => {
+            binding.turn_id = None;
+            Ok(true)
+        }
+        "session_state" if binding.status == "starting" => {
+            if let Some(status) = frame.payload["status"].as_str() {
+                binding.status = status.to_owned();
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn opening_status(state: &StateDir, device: &str, session: &RelaySession) -> Option<&'static str> {
+    let Ok(record) = state.record(&session.address.session_id) else {
+        return Some("reconnect_required");
+    };
+    if !session.exact(&record, device) || !state.agent_is_current(&record.agent) {
+        return Some("reconnect_required");
+    }
+    match record.stage {
+        Stage::Starting => None,
+        Stage::Ready
+            if record
+                .source
+                .as_ref()
+                .is_some_and(|source| source.process.is_live())
+                && record
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.process.is_live()) =>
+        {
+            Some("ready")
+        }
+        _ => Some("reconnect_required"),
+    }
+}
+
+fn opening_frame(session: &RelaySession, status: &str) -> Result<Frame> {
+    addressed(
+        &session.address,
+        None,
+        None,
+        "session_state",
+        json!({"source_id":session.source_id,"status":status}),
+    )
 }
 
 fn retained_turn(state: &StateDir, item: &Pending) -> bool {
@@ -475,14 +583,13 @@ fn publish_catalog(
         .iter()
         .map(|(agent, _)| (agent.id.clone(), agent.revision))
         .collect();
-    for (old, revision) in &journal.agents {
-        if !agents.contains_key(old) {
-            socket.send(&Frame::new(
-                "agent_removed",
-                json!({"id":old,"profile_revision":revision.to_string()}),
-            )?)?;
-        }
+    for frame in queue_removed_agents(journal, &agents)? {
+        socket.send(&frame)?;
     }
+    // Track published identities before the corresponding socket write. If the
+    // bridge disappears during the write, its next catalog still removes them.
+    journal.agents.extend(agents);
+    journal.save()?;
     for agents in catalog.chunks(128) {
         let announcements: Vec<_> = agents.iter().filter(|(agent, _)| state.agent_is_current(agent))
             .map(|(agent, cap)| json!({
@@ -498,8 +605,6 @@ fn publish_catalog(
             )?)?;
         }
     }
-    journal.agents = agents;
-    journal.save()?;
     for offer in state.offers()? {
         if known_offers.contains(&offer.id) {
             continue;
@@ -523,6 +628,36 @@ fn publish_catalog(
         known_offers.insert(offer.id);
     }
     Ok(())
+}
+
+fn queue_removed_agents(
+    journal: &mut RelayJournal,
+    current: &BTreeMap<String, u64>,
+) -> Result<Vec<Frame>> {
+    let removed = journal
+        .agents
+        .iter()
+        .filter(|(id, _)| {
+            !current.contains_key(*id)
+                && !journal.outbox.iter().any(|entry| {
+                    entry.frame.kind == "agent_removed" && entry.frame.payload["id"] == **id
+                })
+        })
+        .map(|(id, revision)| (id.clone(), *revision))
+        .collect::<Vec<_>>();
+    let mut frames = Vec::new();
+    for (id, revision) in removed {
+        let frame = Frame::new(
+            "agent_removed",
+            json!({"id":id,"profile_revision":revision.to_string()}),
+        )?;
+        journal.enqueue(Outgoing {
+            frame: frame.clone(),
+            position: None,
+        })?;
+        frames.push(frame);
+    }
+    Ok(frames)
 }
 
 struct JobResult {
@@ -564,7 +699,12 @@ fn receive(
         && frame.kind == "approval_decision"
         && !journal.current_turn_revision(turn, &address)
     {
-        return socket.send(&command_stage(&frame, "outcome_unknown")?);
+        let outcome = command_stage(&frame, "continue_in_terminal")?;
+        journal.enqueue(Outgoing {
+            frame: outcome.clone(),
+            position: None,
+        })?;
+        return socket.send(&outcome);
     }
     let start = if frame.kind == "start_session" {
         Some(frame.data::<Start>()?)
@@ -720,14 +860,18 @@ fn apply(
                 _ => Err(reconnect_relay()),
             }
         })();
-        let status = if launched
-            .is_ok_and(|record| record.stage == Stage::Ready && session.exact(&record, device))
-        {
-            "ready"
-        } else {
-            "reconnect_required"
-        };
-        return Ok(vec![session_state(frame, &session.source_id, status)?]);
+        if launched.is_ok_and(|record| {
+            session.exact(&record, device) && matches!(record.stage, Stage::Starting | Stage::Ready)
+        }) {
+            // The relay loop observes this exact record even if its original
+            // launch waiter (or socket) has gone away.
+            return Ok(Vec::new());
+        }
+        return Ok(vec![session_state(
+            frame,
+            &session.source_id,
+            "reconnect_required",
+        )?]);
     } else {
         let host = state.delivery_host(&session.address.session_id);
         host.and_then(|host| {
@@ -828,7 +972,11 @@ fn apply(
         )?,
         Ok(SessionEvent::Disconnected) => return Ok(Vec::new()),
         Ok(SessionEvent::Stopped) => session_state(frame, &session.source_id, "stopped")?,
-        Ok(SessionEvent::ContinueInTerminal { .. }) => command_stage(frame, "outcome_unknown")?,
+        Ok(SessionEvent::ContinueInTerminal { .. })
+            if frame.kind == "interrupt" || frame.kind == "approval_decision" =>
+        {
+            command_stage(frame, "continue_in_terminal")?
+        }
         _ => command_stage(frame, "outcome_unknown")?,
     };
     Ok(vec![final_frame])
@@ -844,7 +992,11 @@ fn command_stage(original: &Frame, stage: &str) -> Result<Frame> {
     addressed(
         original.address.as_ref().expect("command was addressed"),
         original.turn_id.as_deref(),
-        None,
+        if stage == "continue_in_terminal" {
+            original.request_id.as_deref()
+        } else {
+            None
+        },
         "command_stage",
         json!({"command_id":original.id,"stage":stage}),
     )
@@ -858,4 +1010,55 @@ fn session_state(original: &Frame, source: &str, status: &str) -> Result<Frame> 
         "session_state",
         json!({"source_id":source,"status":status}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::Profile;
+
+    #[test]
+    fn agent_removal_keeps_its_identity_until_relay_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile::fixture("http://127.0.0.1:1", temp.path().to_owned());
+        let state = StateDir::open(&profile).unwrap();
+        let device = journal::random_id().unwrap();
+        let retired = journal::random_id().unwrap();
+        let mut journal = RelayJournal::open(&state, &device).unwrap();
+        journal.agents.insert(retired.clone(), 3);
+        let frames = queue_removed_agents(&mut journal, &BTreeMap::new()).unwrap();
+        let frame = &frames[0];
+        assert_eq!(frame.payload, json!({"id":retired,"profile_revision":"3"}));
+        drop(journal);
+
+        let mut journal = RelayJournal::open(&state, &device).unwrap();
+        assert_eq!(journal.outbox[0].frame.id, frame.id);
+        assert!(
+            queue_removed_agents(&mut journal, &BTreeMap::new())
+                .unwrap()
+                .is_empty()
+        );
+        let receipt = Frame::new("event_receipt", json!({"id":frame.id,"replay":false})).unwrap();
+        journal.receipt(&state, &receipt).unwrap();
+        assert!(!journal.agents.contains_key(&retired));
+        assert!(journal.outbox.is_empty());
+    }
+
+    #[test]
+    fn terminal_only_decision_echoes_the_native_request_address() {
+        let examples: Value =
+            serde_json::from_str(include_str!("../../../contracts/connected/examples.json"))
+                .unwrap();
+        let mut command: Frame =
+            serde_json::from_value(examples["approval_requested"].clone()).unwrap();
+        command.kind = "approval_decision".to_owned();
+        let frame = command_stage(&command, "continue_in_terminal").unwrap();
+        assert_eq!(frame.turn_id, command.turn_id);
+        assert_eq!(frame.request_id, command.request_id);
+        assert_eq!(frame.address, command.address);
+        assert_eq!(
+            frame.payload,
+            json!({"command_id":command.id,"stage":"continue_in_terminal"})
+        );
+    }
 }

@@ -212,17 +212,7 @@ impl Adapter for Codex {
             "thread/resume"
         } else {
             if spec.tools.is_some() {
-                let definitions = tools::definitions()
-                    .into_iter()
-                    .filter(|tool| {
-                        cfg.mode != ProfileMode::IrichOnly || tool["name"] != "irich_file"
-                    })
-                    .map(|mut tool| {
-                        tool["type"] = json!("function");
-                        tool
-                    })
-                    .collect::<Vec<_>>();
-                params["dynamicTools"] = json!(definitions);
+                params["dynamicTools"] = json!(managed_tools(cfg.mode));
             }
             "thread/start"
         };
@@ -257,7 +247,7 @@ impl Adapter for Codex {
             ));
         }
         server.rpc.check_queue(&thread_id)?;
-        if cfg.mode != ProfileMode::Custom {
+        if cfg.mode == ProfileMode::Workspace {
             let inventory = server.rpc.request(
                 "mcpServerStatus/list",
                 json!({"threadId":thread_id,"limit":100}),
@@ -272,10 +262,12 @@ impl Adapter for Codex {
         }
 
         // Naming materializes the otherwise empty rollout so another client can resume it.
-        server.rpc.request(
-            "thread/name/set",
-            json!({"threadId":thread_id,"name":"i.rich conversation"}),
-        )?;
+        if spec.resume_thread.is_none() {
+            server.rpc.request(
+                "thread/name/set",
+                json!({"threadId":thread_id,"name":"i.rich conversation"}),
+            )?;
+        }
         let locator = format!("unix://{}", server.socket.locator.display());
         let mut tui = if cfg.mode == ProfileMode::IrichOnly {
             let mut command = policy.command(cfg);
@@ -298,6 +290,13 @@ impl Adapter for Codex {
         if !terminal.is_live() {
             let _ = tui.try_wait();
             return Err(Error::local("The Codex terminal exited during startup."));
+        }
+        if cfg.mode == ProfileMode::IrichOnly
+            && let Err(error) =
+                verify_exclusive_thread(&mut server.rpc, &policy.home, cwd, &thread_id)
+        {
+            let _ = terminal.stop_owned(&mut tui);
+            return Err(error);
         }
         let source = Source {
             thread_id,
@@ -360,6 +359,15 @@ impl Adapter for Codex {
         }
         rpc.check_home(configured_home(&spec.agent).as_deref())?;
         rpc.require_loaded(&source.thread_id, false)?;
+        if profile.mode == ProfileMode::IrichOnly {
+            if !managed || source.tools.is_none() {
+                return Err(unavailable());
+            }
+            let cwd = source.socket.path.parent().ok_or_else(unavailable)?;
+            let policy = Policy::new(&spec.agent, &[cwd])?;
+            policy.verify_only(&mut rpc, cwd)?;
+            verify_exclusive_thread(&mut rpc, &policy.home, cwd, &source.thread_id)?;
+        }
         rpc.check_queue(&source.thread_id)?;
         if !rpc.logged_in()? {
             return Err(login_required());
@@ -384,6 +392,122 @@ impl Adapter for Codex {
         let server_result = source.process.stop_recovered();
         terminal_result.and(server_result)
     }
+}
+
+fn managed_tools(mode: ProfileMode) -> Vec<Value> {
+    tools::definitions()
+        .into_iter()
+        .filter(|tool| mode != ProfileMode::IrichOnly || tool["name"] != "irich_file")
+        .map(|mut tool| {
+            tool["type"] = json!("function");
+            tool
+        })
+        .collect()
+}
+
+const MAX_ROLLOUT_METADATA: u64 = 256 * 1024;
+
+/// Codex 0.177.4 persists the dynamic tool registration in the first rollout
+/// metadata record. Read that record only, from the verified isolated home.
+fn verify_rollout_tools(home: &Path, path: &Path, thread: &str) -> Result<()> {
+    use std::{
+        fs::{self, OpenOptions},
+        io::{BufRead, BufReader, Read},
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let invalid = || profile_error("Codex did not confirm the registered exclusive i.rich tools.");
+    let path = fs::canonicalize(path).map_err(|_| invalid())?;
+    if !path.starts_with(home.join("sessions")) || path.extension().is_none_or(|ext| ext != "jsonl")
+    {
+        return Err(invalid());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    if !metadata.is_file()
+        || metadata.uid() != crate::bridge::terminal::owner_uid()
+        || metadata.nlink() != 1
+    {
+        return Err(invalid());
+    }
+    let mut line = Vec::new();
+    BufReader::new(file.take(MAX_ROLLOUT_METADATA + 1))
+        .read_until(b'\n', &mut line)
+        .map_err(|_| invalid())?;
+    if line.last() != Some(&b'\n') || line.len() as u64 > MAX_ROLLOUT_METADATA {
+        return Err(invalid());
+    }
+    let receipt: Value = serde_json::from_slice(&line).map_err(|_| invalid())?;
+    let payload = &receipt["payload"];
+    if receipt["ordinal"] != 0
+        || receipt["type"] != "session_meta"
+        || payload["id"] != thread
+        || payload["session_id"] != thread
+        || payload["cli_version"] != ONLY_VERSION
+        || payload["model_provider"] != "openai"
+    {
+        return Err(invalid());
+    }
+    let mut registered = payload["dynamic_tools"]
+        .as_array()
+        .cloned()
+        .ok_or_else(invalid)?;
+    for tool in &mut registered {
+        let properties = tool.as_object_mut().ok_or_else(invalid)?;
+        if properties.get("outputSchema").is_some_and(Value::is_null) {
+            properties.remove("outputSchema");
+        }
+        if properties
+            .get("deferLoading")
+            .is_some_and(|flag| flag == false)
+        {
+            properties.remove("deferLoading");
+        }
+    }
+    if registered != managed_tools(ProfileMode::IrichOnly) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn verify_exclusive_thread(rpc: &mut Rpc, home: &Path, cwd: &Path, thread: &str) -> Result<()> {
+    let inventory = rpc.request(
+        "mcpServerStatus/list",
+        json!({"threadId":thread,"limit":100}),
+    )?;
+    if !inventory["data"].as_array().is_some_and(Vec::is_empty)
+        || !inventory["nextCursor"].is_null()
+    {
+        return Err(profile_error(
+            "The selected profile exposes an unverified MCP tool inventory.",
+        ));
+    }
+    let info = rpc.request(
+        "thread/read",
+        json!({"threadId":thread,"includeTurns":false}),
+    )?;
+    let native = &info["thread"];
+    if native["id"] != thread
+        || native["ephemeral"] != false
+        || native["model"] != ONLY_MODEL
+        || native["modelProvider"] != "openai"
+        || native["cwd"]
+            .as_str()
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .as_deref()
+            != Some(cwd)
+    {
+        return Err(profile_error(
+            "Codex did not confirm the exclusive native thread and model.",
+        ));
+    }
+    let path = native["path"]
+        .as_str()
+        .ok_or_else(|| profile_error("Codex did not report the registered thread metadata."))?;
+    verify_rollout_tools(home, Path::new(path), thread)
 }
 
 fn version(binary: &Path) -> Result<String> {
@@ -1706,6 +1830,38 @@ fn forward(thread: &str, turn: &mut Turn, message: Value, outgoing: &SyncSender<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restricted_rollout_requires_the_exact_native_tool_registration() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let dir = home.join("sessions");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("thread.jsonl");
+        let mut receipt = json!({"ordinal":0,"type":"session_meta","payload":{
+            "id":"thread","session_id":"thread","cli_version":ONLY_VERSION,"model_provider":"openai",
+            "dynamic_tools":managed_tools(ProfileMode::IrichOnly)
+        }});
+        let save = |receipt: &Value| {
+            std::fs::write(&file, format!("{receipt}\nprivate transcript never read")).unwrap()
+        };
+        save(&receipt);
+        assert!(verify_rollout_tools(&home, &file, "thread").is_ok());
+        assert!(verify_rollout_tools(&home, &file, "different").is_err());
+        receipt["payload"]["dynamic_tools"].as_array_mut().unwrap()
+            .push(json!({"type":"function","name":"shell","description":"unexpected","inputSchema":{"type":"object"}}));
+        save(&receipt);
+        assert!(verify_rollout_tools(&home, &file, "thread").is_err());
+        let wrong = home.join("outside.jsonl");
+        std::fs::copy(&file, &wrong).unwrap();
+        assert!(verify_rollout_tools(&home, &wrong, "thread").is_err());
+        receipt["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dynamic_tools");
+        save(&receipt);
+        assert!(verify_rollout_tools(&home, &file, "thread").is_err());
+    }
+
     use super::*;
     use std::{
         fs,

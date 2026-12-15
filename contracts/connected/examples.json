@@ -330,6 +330,38 @@
       "stage": "started"
     }
   },
+  "continue_in_terminal": {
+    "major": 1,
+    "minor": 0,
+    "id": "QEBAQEBAQEBAQEBAQEBAQA",
+    "chat_id": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "session_id": "CgoKCgoKCgoKCgoKCgoKCg",
+    "generation": "1",
+    "revision": "1",
+    "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+    "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+    "type": "command_stage",
+    "payload": {
+      "command_id": "ExMTExMTExMTExMTExMTEw",
+      "stage": "continue_in_terminal"
+    }
+  },
+  "approval_continue_in_terminal": {
+    "id": "FxcXFxcXFxcXFxcXFxcXFw",
+    "seq": "9",
+    "role": "assistant",
+    "text": "",
+    "references": [],
+    "steps": [],
+    "results": [],
+    "approval": {
+      "turn_id": "DAwMDAwMDAwMDAwMDAwMDA",
+      "request_id": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ",
+      "action": "Write report",
+      "scope": "Research workspace",
+      "status": "continue_in_terminal"
+    }
+  },
   "session_ready": {
     "major": 1,
     "minor": 0,

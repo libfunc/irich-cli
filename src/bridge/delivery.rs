@@ -323,7 +323,22 @@ impl RelayJournal {
             }
             host.acknowledge(position)?;
         }
-        self.outbox.remove(index);
+        self.retire(index)
+    }
+
+    fn retire(&mut self, index: usize) -> Result<()> {
+        let retired = self.outbox.remove(index);
+        if retired.frame.kind == "agent_removed"
+            && let Some(agent) = retired.frame.payload["id"].as_str()
+            && self.agents.get(agent).is_some_and(|revision| {
+                retired.frame.payload["profile_revision"]
+                    .as_str()
+                    .and_then(super::client::counter)
+                    == Some(*revision)
+            })
+        {
+            self.agents.remove(agent);
+        }
         self.save()
     }
 
@@ -346,8 +361,7 @@ impl RelayJournal {
         {
             host.acknowledge(position)?;
         }
-        self.outbox.remove(index);
-        self.save()
+        self.retire(index)
     }
 
     pub(super) fn project_spool(
@@ -508,9 +522,20 @@ fn project(
             if seconds == 0 {
                 return Ok(None);
             }
-            addressed(&current.address, Some(turn_id), Some(&prompt.request_id), "approval_requested", json!({
+            let mut payload = json!({
                 "request_fingerprint":prompt.request_fingerprint,"action":prompt.action,"scope":prompt.scope,"expires_in_seconds":seconds
-            })).map(Some)
+            });
+            if let Some(preview) = super::approvals::safe_preview(&prompt.preview) {
+                payload["preview"] = json!(preview);
+            }
+            addressed(
+                &current.address,
+                Some(turn_id),
+                Some(&prompt.request_id),
+                "approval_requested",
+                payload,
+            )
+            .map(Some)
         }
         SessionEvent::ApprovalResolved {
             turn_id,
@@ -558,6 +583,242 @@ mod relay_tests {
                 json!({"major":1,"minor":0,"id":id,"type":kind,"payload":payload}).to_string(),
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn only_allowlisted_native_preview_is_projected() {
+        let root = tempfile::tempdir().unwrap();
+        let examples: Value =
+            serde_json::from_str(include_str!("../../contracts/connected/examples.json")).unwrap();
+        let binding: RelayBinding =
+            serde_json::from_value(examples["bridge_welcome"]["payload"]["bindings"][0].clone())
+                .unwrap();
+        let prompt = super::super::approvals::Prompt {
+            request_id: journal::random_id().unwrap(),
+            request_fingerprint: "fixture-fingerprint".to_owned(),
+            action: "Run a shell command".to_owned(),
+            scope: "Selected Codex conversation".to_owned(),
+            preview: "git status --short".to_owned(),
+            expires_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 60,
+        };
+        let mut event = SessionEvent::ApprovalRequested {
+            turn_id: binding.turn_id.clone().unwrap(),
+            prompt,
+        };
+        let allowed = project(&BTreeMap::new(), &binding, &event, root.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(allowed.payload["preview"], "git status --short");
+        let SessionEvent::ApprovalRequested { prompt, .. } = &mut event else {
+            unreachable!()
+        };
+        prompt.preview = "git status --short /secret/path".to_owned();
+        let rejected = project(&BTreeMap::new(), &binding, &event, root.path())
+            .unwrap()
+            .unwrap();
+        assert!(rejected.payload.get("preview").is_none());
+    }
+
+    #[test]
+    fn reconnect_keeps_a_slow_native_start_and_reports_its_later_readiness() {
+        use crate::bridge::{
+            adapters::Source,
+            config::{AgentConfig, Harness, ProfileMode},
+            journal::{Binding, ControlIdentity, Ownership, Stage, VERSION},
+            terminal::{ProcessIdentity, SocketIdentity},
+        };
+        use std::os::unix::net::UnixListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::fixture(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            root.path().to_owned(),
+        );
+        let state = StateDir::open(&profile).unwrap();
+        let client = BridgeClient::new(&profile, &state, None).unwrap();
+        let identity = DeviceIdentity {
+            id: journal::random_id().unwrap(),
+            secret: "fixture".to_owned(),
+        };
+        let examples: Value =
+            serde_json::from_str(include_str!("../../contracts/connected/examples.json")).unwrap();
+        let mut welcome = examples["bridge_welcome"]["payload"].clone();
+        let mut starting: RelayBinding =
+            serde_json::from_value(welcome["bindings"][0].clone()).unwrap();
+        starting.status = "starting".to_owned();
+        starting.turn_id = None;
+        welcome["bindings"] = json!([starting]);
+        let mut start: Frame = serde_json::from_value(examples["start_session"].clone()).unwrap();
+        start.address = Some(starting.address.clone());
+        welcome["pending"] = json!([{
+            "type":"start_session","id":start.id,"chat_id":starting.address.chat_id,
+            "session_id":starting.address.session_id,"generation":starting.address.generation,
+            "revision":starting.address.revision,"source_id":starting.source_id,"seq":"1","stage":"received"
+        }]);
+
+        let agent = AgentConfig {
+            id: starting.agent_id.clone(),
+            alias: "fixture".to_owned(),
+            name: "Fixture".to_owned(),
+            workspace: root.path().to_owned(),
+            workspace_alias: "Fixture".to_owned(),
+            mode: ProfileMode::Custom,
+            harness: Harness::ClaudeCode,
+            binary: "/bin/false".into(),
+            model: None,
+            codex_home: None,
+            claude_home: None,
+            claude_development_channel: true,
+            claude_channel_plugin: None,
+            revision: 1,
+        };
+        journal::save(&state.root.join("agents.json"), &vec![agent.clone()]).unwrap();
+        let worker = ProcessIdentity::read(std::process::id()).unwrap();
+        let sessions = state.root.join("sessions");
+        journal::private_dir(&sessions).unwrap();
+        let dir = sessions.join(&starting.address.session_id);
+        journal::private_dir(&dir).unwrap();
+        let record_path = dir.join("record.json");
+        let mut record = SessionRecord {
+            version: VERSION,
+            context: state.context.clone(),
+            binding: Binding {
+                device_id: identity.id.clone(),
+                agent_id: agent.id.clone(),
+                chat_id: starting.address.chat_id.clone(),
+                session_id: starting.address.session_id.clone(),
+                generation: 1,
+                revision: 1,
+            },
+            owner: Ownership::Managed,
+            agent,
+            attachment: None,
+            offer_id: None,
+            resume_thread: None,
+            stage: Stage::Starting,
+            starting_worker: Some(worker.clone()),
+            control: None,
+            authorization: Some("fixture".to_owned()),
+            source: None,
+            terminal: None,
+            last_confirmed_position: 0,
+            last_emitted_position: 0,
+            last_offered_position: 0,
+            deliveries: Default::default(),
+            local_path: None,
+            pending: None,
+            pending_approval: None,
+            stop_command_id: None,
+            completed_command_ids: Vec::new(),
+            command_outcomes: Default::default(),
+            reason: None,
+        };
+        record.save(&record_path).unwrap();
+        let mut saved = RelayJournal::open(&state, &identity.id).unwrap();
+        let address = starting.address.clone();
+        saved.sessions.insert(
+            address.session_id.clone(),
+            RelaySession {
+                address: address.clone(),
+                agent_id: starting.agent_id.clone(),
+                source_id: starting.source_id.clone(),
+            },
+        );
+        saved.commands.insert(
+            command_key(&address.session_id, &start.id),
+            CommandAddress {
+                address,
+                kind: "start_session".to_owned(),
+                source_id: starting.source_id.clone(),
+                turn_id: None,
+                request_id: None,
+            },
+        );
+        saved.save().unwrap();
+
+        let runtime = crate::bridge::adapters::runtime_dir().unwrap();
+        let locator = runtime.path().join("native.sock");
+        let native = UnixListener::bind(&locator).unwrap();
+        let socket = SocketIdentity::read(&locator).unwrap();
+        let server = thread::spawn(move || {
+            let _native = native;
+            let _runtime = runtime;
+            for attempt in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let hello = read(&mut ws);
+                write(
+                    &mut ws,
+                    hello["id"].as_str().unwrap(),
+                    "bridge_welcome",
+                    welcome.clone(),
+                );
+                let reconcile = read(&mut ws);
+                assert_eq!(reconcile["type"], "bridge_reconcile");
+                assert_eq!(
+                    reconcile["payload"]["commands"][0]["disposition"],
+                    "retained"
+                );
+                assert_eq!(reconcile["payload"]["missing_sessions"], json!([]));
+                if attempt == 0 {
+                    continue;
+                }
+                let id = reconcile["id"].as_str().unwrap();
+                write(&mut ws, id, "bridge_ready", json!({}));
+                record.stage = Stage::Ready;
+                record.starting_worker = None;
+                record.source = Some(Source {
+                    thread_id: "fixture-native-thread".into(),
+                    socket: socket.clone(),
+                    process: worker.clone(),
+                    profile: None,
+                    tools: None,
+                });
+                record.control = Some(ControlIdentity {
+                    socket: socket.clone(),
+                    process: worker.clone(),
+                    instance: "fixture".into(),
+                });
+                record.save(&record_path).unwrap();
+                loop {
+                    let ready = read(&mut ws);
+                    if ready["type"] == "agent_catalog" {
+                        continue;
+                    }
+                    assert_eq!(ready["type"], "session_state");
+                    assert_eq!(
+                        ready["payload"],
+                        json!({"source_id":starting.source_id,"status":"ready"})
+                    );
+                    write(
+                        &mut ws,
+                        id,
+                        "event_receipt",
+                        json!({"id":ready["id"],"replay":false}),
+                    );
+                    break;
+                }
+                write(
+                    &mut ws,
+                    id,
+                    "error",
+                    json!({"code":"connected_disabled","message":"disabled"}),
+                );
+            }
+        });
+        assert_eq!(
+            client.run(identity).unwrap_err().code(),
+            "connected_disabled"
+        );
+        server.join().unwrap();
     }
 
     #[test]

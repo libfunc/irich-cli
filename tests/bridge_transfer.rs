@@ -40,3 +40,20 @@ fn transfer_permits_have_separate_direction_size_and_address() {
     assert!(request["payload"].get("permit").is_none());
     assert!(request["payload"].get("path").is_none());
 }
+
+#[test]
+fn a_file_permit_request_rejects_local_path_and_invalid_digest() {
+    use serde_json::{Value, json};
+    let schema: Value =
+        serde_json::from_str(include_str!("../contracts/connected/schema.json")).unwrap();
+    let examples: Value =
+        serde_json::from_str(include_str!("../contracts/connected/examples.json")).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(&examples));
+    let mut local_path = examples.clone();
+    local_path["upload_request"]["payload"]["path"] = json!("/tmp/model-chosen-file.csv");
+    assert!(!validator.is_valid(&local_path));
+    let mut wrong_digest = examples;
+    wrong_digest["upload_request"]["payload"]["sha256"] = json!("not-a-digest");
+    assert!(!validator.is_valid(&wrong_digest));
+}

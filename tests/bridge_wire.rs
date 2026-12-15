@@ -177,3 +177,20 @@ fn checked_in_protocol_examples_follow_the_server_schema() {
     other_adapter["bridge_welcome"]["payload"]["bindings"][0]["revision"] = json!(1);
     assert!(!validator.is_valid(&other_adapter));
 }
+
+#[test]
+fn terminal_only_receipt_keeps_the_original_approval_address() {
+    let examples: Value =
+        serde_json::from_str(include_str!("../contracts/connected/examples.json")).unwrap();
+    let decision = &examples["decide_approval"];
+    let receipt = &examples["continue_in_terminal"];
+    let card = &examples["approval_continue_in_terminal"]["approval"];
+    assert_eq!(receipt["type"], "command_stage");
+    assert_eq!(receipt["payload"]["command_id"], decision["id"]);
+    assert_eq!(receipt["payload"]["stage"], "continue_in_terminal");
+    assert_eq!(receipt["session_id"], decision["session_id"]);
+    assert_eq!(receipt["generation"], decision["generation"]);
+    assert_eq!(receipt["turn_id"], card["turn_id"]);
+    assert_eq!(receipt["request_id"], card["request_id"]);
+    assert_eq!(card["status"], "continue_in_terminal");
+}

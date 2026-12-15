@@ -15,6 +15,9 @@
     "agents": {
       "$ref": "#/$defs/ConnectedPage2"
     },
+    "approval_continue_in_terminal": {
+      "$ref": "#/$defs/ChatMessage"
+    },
     "approval_requested": {
       "$ref": "#/$defs/Envelope"
     },
@@ -61,6 +64,9 @@
       "$ref": "#/$defs/ChatPage"
     },
     "command_stage": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "continue_in_terminal": {
       "$ref": "#/$defs/Envelope"
     },
     "conversation_offer": {
@@ -262,6 +268,8 @@
     "start_session",
     "bridge_turn",
     "command_stage",
+    "continue_in_terminal",
+    "approval_continue_in_terminal",
     "session_ready",
     "turn_result",
     "approval_requested",
@@ -605,7 +613,8 @@
         "allowed",
         "denied",
         "expired",
-        "outcome_unknown"
+        "outcome_unknown",
+        "continue_in_terminal"
       ]
     },
     "ApprovalView": {
@@ -1693,7 +1702,8 @@
         "received",
         "started",
         "completed",
-        "outcome_unknown"
+        "outcome_unknown",
+        "continue_in_terminal"
       ]
     },
     "DeviceDescription": {

@@ -213,7 +213,7 @@ impl OutputRegistry {
     }
 
     pub fn authorize_upload(
-        &mut self,
+        &self,
         turn: &TurnKey,
         have_consent: bool,
         result_id: Option<&str>,
@@ -238,14 +238,25 @@ impl OutputRegistry {
             .manifest
             .clone();
         let file = self.open_verified(turn, &output)?;
-        self.records
+        Ok((output, file))
+    }
+
+    pub fn start_upload(&mut self, output: &OutputRef) -> Result<()> {
+        let entry = self
+            .records
             .outputs
             .get_mut(&output.id)
-            .expect("verified output")
-            .uploaded = true;
-        // An HTTP reply can be lost. Never issue a second ingest for this result.
-        self.save()?;
-        Ok((output, file))
+            .filter(|entry| {
+                !entry.uploaded
+                    && entry.manifest.sha256 == output.sha256
+                    && entry.manifest.bytes == output.bytes
+                    && entry.manifest.format == output.format
+            })
+            .ok_or_else(invalid_output)?;
+        // An HTTP reply can be lost. Burn the result before admitting its
+        // HTTP attempt, after the correctly addressed permit was accepted.
+        entry.uploaded = true;
+        self.save()
     }
 
     pub fn provenance_for(&self, output: &OutputRef) -> Option<Vec<Value>> {
@@ -270,6 +281,9 @@ impl OutputRegistry {
 }
 
 impl OutputRef {
+    pub fn same_result(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
     pub fn metadata(&self) -> Value {
         json!({"result_id":self.id,"bytes":self.bytes.to_string(),"sha256":self.sha256,"format":self.format})
     }
@@ -324,6 +338,13 @@ impl Permit {
             .ok_or_else(invalid_output)
     }
 
+    pub fn check_upload(&self, output: &OutputRef) -> Result<()> {
+        if self.direction != "upload" || output.bytes > self.limit()? {
+            return Err(invalid_output());
+        }
+        Ok(())
+    }
+
     pub fn upload(
         self,
         client: &Client,
@@ -332,9 +353,7 @@ impl Permit {
         output: OutputRef,
         file: File,
     ) -> Result<Value> {
-        if self.direction != "upload" || output.bytes > self.limit()? {
-            return Err(invalid_output());
-        }
+        self.check_upload(&output)?;
         let reply = client
             .post(endpoint)
             .bearer_auth(device_secret)
@@ -457,9 +476,14 @@ mod tests {
             turn: "next".into(),
             ..turn
         };
+        // A known preflight rejection must leave the verified output usable.
+        registry
+            .authorize_upload(&follow_up, true, Some(&output.id))
+            .unwrap();
         let (authorized, file) = registry
             .authorize_upload(&follow_up, true, Some(&output.id))
             .unwrap();
+        registry.start_upload(&authorized).unwrap();
         assert!(
             registry
                 .authorize_upload(&follow_up, true, Some(&authorized.id))

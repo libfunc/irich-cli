@@ -161,8 +161,10 @@ impl Service {
             .collect::<Vec<_>>()
             .join(" ");
         let environment = systemd_quote(&format!("IRICH_CONFIG_DIR={}", as_text(config)?));
+        // The service supervises the relay connection. Detached session
+        // workers and native terminals have their own verified lifetimes.
         Ok(format!(
-            "[Unit]\nDescription=i.rich Connected Agents\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment={environment}\nExecStart={command}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
+            "[Unit]\nDescription=i.rich Connected Agents\nAfter=network-online.target\n\n[Service]\nType=simple\nKillMode=process\nEnvironment={environment}\nExecStart={command}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
         ))
     }
 
@@ -306,6 +308,8 @@ mod tests {
         assert!(body.contains("/tmp/irich cli"));
         assert!(body.contains("IRICH_CONFIG_DIR"));
         assert!(!body.contains("Authorization"));
+        #[cfg(target_os = "linux")]
+        assert!(body.lines().any(|line| line == "KillMode=process"));
         assert_eq!(
             service.change(Action::Status, &args, directory).unwrap()["running"],
             true

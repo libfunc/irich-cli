@@ -43,6 +43,10 @@ pub(crate) struct CodexRequest {
     preview: String,
 }
 
+pub(super) fn safe_preview(value: &str) -> Option<&str> {
+    matches!(value, "pwd" | "ls" | "git status" | "git status --short").then_some(value)
+}
+
 impl CodexRequest {
     pub fn read(message: &Value) -> Option<Self> {
         let method = message["method"].as_str()?;
@@ -56,9 +60,7 @@ impl CodexRequest {
         let command = params["command"].as_str()?;
         // Use exact previews for commands whose arguments cannot disclose secret
         // project or shell content. Other commands and file diffs stay terminal-only.
-        if !matches!(command, "pwd" | "ls" | "git status" | "git status --short") {
-            return None;
-        }
+        let command = safe_preview(command)?;
         if let Some(choices) = params["availableDecisions"].as_array()
             && !(choices.contains(&json!("accept")) && choices.contains(&json!("decline")))
         {
