@@ -1210,6 +1210,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
         let (tool_tx, tool_rx) = mpsc::channel();
         let mut requested = std::collections::BTreeSet::new();
         let mut active = None;
+        let mut last_website_turn = None;
         let mut native_link = Some(native_link);
         let mut stop_requested = false;
         loop {
@@ -1219,19 +1220,11 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                     return;
                 }
             }
-            while let Some(message) = rpc.tool_calls.pop_front() {
-                native_tool(
-                    message,
-                    &thread_id,
-                    tool_scope.as_ref(),
-                    &mut requested,
-                    &tool_tx,
-                );
-            }
             match incoming.try_recv() {
                 Ok(AdapterCommand::Send { command_id, text }) if active.is_none() => {
                     match begin_turn(&mut rpc, &thread_id, &command_id, &text) {
                         Ok(Some((mut turn, early))) => {
+                            last_website_turn = Some(turn.id.clone());
                             if outgoing
                                 .send(AdapterEvent::Started {
                                     turn_id: turn.id.clone(),
@@ -1312,12 +1305,26 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                 Ok(AdapterCommand::Disconnect) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => {}
             }
+            while let Some(message) = rpc.tool_calls.pop_front() {
+                native_tool(
+                    message,
+                    &thread_id,
+                    tool_scope.as_ref(),
+                    active.as_ref(),
+                    false,
+                    &mut requested,
+                    &tool_tx,
+                );
+            }
             match rpc.message() {
                 Ok(Some(message)) if message["method"] == "item/tool/call" => {
+                    let idle = message["params"]["turnId"].as_str() != last_website_turn.as_deref();
                     native_tool(
                         message,
                         &thread_id,
                         tool_scope.as_ref(),
+                        active.as_ref(),
+                        idle,
                         &mut requested,
                         &tool_tx,
                     );
@@ -1381,6 +1388,8 @@ fn native_tool(
     message: Value,
     thread: &str,
     scope: Option<&tools::Scope>,
+    active: Option<&Turn>,
+    idle_allowed: bool,
     requested: &mut std::collections::BTreeSet<String>,
     replies: &mpsc::Sender<(String, Value)>,
 ) {
@@ -1409,11 +1418,23 @@ fn native_tool(
     if !requested.insert(key.clone()) {
         return;
     }
+    let website = match active {
+        Some(active) if active.id == turn && !active.finished && active.is_remote() => true,
+        None if idle_allowed => false,
+        _ => {
+            let _ = replies.send((
+                key,
+                native_tool_reply(id, tools::tool_error("turn_unattributed")),
+            ));
+            return;
+        }
+    };
     let root = scope.root.clone();
     let proof = tools::Proof::Codex {
         session: scope.session.clone(),
         thread: thread.to_owned(),
         native_turn: turn.to_owned(),
+        website,
     };
     let replies = replies.clone();
     let id = id.clone();
@@ -1422,10 +1443,13 @@ fn native_tool(
     thread::spawn(move || {
         let value = tools::invoke(&root, proof, &name, arguments)
             .unwrap_or_else(|error| tools::tool_error(error.code()));
-        let reply = json!({"id":id,"result":{"success":value.get("error").is_none(),
-            "contentItems":[{"type":"inputText","text":value.to_string()}]}});
-        let _ = replies.send((key, reply));
+        let _ = replies.send((key, native_tool_reply(&id, value)));
     });
+}
+
+fn native_tool_reply(id: &Value, value: Value) -> Value {
+    json!({"id":id,"result":{"success":value.get("error").is_none(),
+        "contentItems":[{"type":"inputText","text":value.to_string()}]}})
 }
 
 fn wait_for_stop(

@@ -56,6 +56,7 @@ pub(super) enum Proof {
         session: String,
         thread: String,
         native_turn: String,
+        website: bool,
     },
     Claude {
         thread: String,
@@ -110,6 +111,7 @@ pub(super) fn invoke(root: &Path, proof: Proof, name: &str, arguments: Value) ->
 pub(super) fn tool_error(code: &str) -> Value {
     json!({"error":{"code":code,"message": match code {
         "outcome_unknown" => "The operation did not return a receipt. Check its outcome before repeating it.",
+        "turn_unattributed" => "The connected tool cannot verify a website turn for this request.",
         "tab_unavailable" => "No selected tab is available to this turn.",
         "stale_control" => "The selected tab changed before the operation completed.",
         "grant_changed" => "The connection grant changed.",
@@ -855,6 +857,7 @@ impl RelayJournal {
                     session,
                     thread,
                     native_turn,
+                    website,
                 } if record.agent.harness == Harness::Codex => {
                     session == &binding.address.session_id
                         && thread == &source.thread_id
@@ -862,12 +865,12 @@ impl RelayJournal {
                             .control
                             .as_ref()
                             .is_some_and(|control| &control.process == peer)
-                        && match (pending, &binding.turn_id) {
-                            (Some(pending), Some(turn)) => {
+                        && match (website, pending, &binding.turn_id) {
+                            (true, Some(pending), Some(turn)) => {
                                 &pending.turn_id == turn
                                     && pending.harness_turn_id.as_ref() == Some(native_turn)
                             }
-                            (None, None) => true,
+                            (false, None, None) => true,
                             _ => false,
                         }
                 }

@@ -91,7 +91,7 @@ mod codex {
         fs,
         io::{BufRead, BufReader, Write},
         os::unix::{
-            fs::PermissionsExt,
+            fs::{MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
@@ -113,6 +113,9 @@ mod codex {
     const TURN: &str = "AAAAAAAAAAAAAAAAAAAAAg";
     const DECISION: &str = "AAAAAAAAAAAAAAAAAAAAAw";
     const NATIVE_APPROVAL: u64 = 808;
+    const QUEUED_TOOL: u64 = 810;
+    const DIRECT_TOOL: u64 = 811;
+    const IDLE_TOOL: u64 = 812;
 
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum ReplyMode {
@@ -258,10 +261,17 @@ mod codex {
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let mut awaiting_approval = false;
+        let mut ready_to_emit_idle_tool = false;
         while !stop.load(Ordering::Relaxed) {
             if awaiting_approval && local_deny.load(Ordering::Acquire) {
                 resolve_approval(&mut ws, false);
                 awaiting_approval = false;
+            }
+            if ready_to_emit_idle_tool && local_deny.swap(false, Ordering::AcqRel) {
+                ws.send(Message::text(
+                    native_tool(IDLE_TOOL, LOCAL, "irich_list", json!({})).to_string(),
+                ))
+                .unwrap();
             }
             let request: Value = match ws.read() {
                 Ok(Message::Text(text)) => serde_json::from_str(&text).unwrap(),
@@ -283,6 +293,13 @@ mod codex {
                     resolve_approval(&mut ws, approved);
                     awaiting_approval = false;
                 }
+                continue;
+            }
+            if matches!(
+                request["id"].as_u64(),
+                Some(QUEUED_TOOL | DIRECT_TOOL | IDLE_TOOL)
+            ) && request.get("method").is_none()
+            {
                 continue;
             }
             let method = request["method"].as_str().unwrap();
@@ -399,6 +416,18 @@ mod codex {
                         ))
                         .unwrap();
                     }
+                    if mode == ReplyMode::Contaminated {
+                        ws.send(Message::text(
+                            native_tool(
+                                QUEUED_TOOL,
+                                REMOTE,
+                                "irich_file",
+                                json!({"type":"upload"}),
+                            )
+                            .to_string(),
+                        ))
+                        .unwrap();
+                    }
                     if mode != ReplyMode::ReceiptLimit {
                         let chunk = event(
                             "item/agentMessage/delta",
@@ -438,8 +467,16 @@ mod codex {
                 json!({"id":request["id"],"result":to_send})
             };
             ws.send(Message::text(reply.to_string())).unwrap();
+            if mode == ReplyMode::Contaminated && method == "thread/queue/list" {
+                ready_to_emit_idle_tool = true;
+            }
             if method == "thread/queue/start" {
                 if mode == ReplyMode::Contaminated {
+                    ws.send(Message::text(
+                        native_tool(DIRECT_TOOL, REMOTE, "irich_tab", json!({"type":"snapshot"}))
+                            .to_string(),
+                    ))
+                    .unwrap();
                     continue;
                 }
                 if mode != ReplyMode::ReceiptLimit {
@@ -503,6 +540,12 @@ mod codex {
         ] {
             ws.send(Message::text(message.to_string())).unwrap();
         }
+    }
+
+    fn native_tool(id: u64, turn: &str, name: &str, arguments: Value) -> Value {
+        json!({"id":id,"method":"item/tool/call","params":{
+            "threadId":REQUESTED,"turnId":turn,"tool":name,"arguments":arguments
+        }})
     }
 
     fn event(method: &str, params: Value) -> Value {
@@ -872,7 +915,7 @@ mod codex {
     }
 
     #[test]
-    fn does_not_interrupt_a_turn_with_local_input() {
+    fn rejects_website_tools_and_interrupt_after_local_input_in_a_managed_session() {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let app = App::spawn(ReplyMode::Contaminated);
@@ -889,7 +932,84 @@ mod codex {
             config: config.path(),
             id: session,
         };
-        let attached = record(&record_path(config.path(), session));
+        let path = record_path(config.path(), session);
+        let mut attached = record(&path);
+        let old_worker = attached["control"]["process"]["pid"]
+            .as_u64()
+            .unwrap()
+            .to_string();
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-KILL", &old_worker])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Reattach the managed worker to a fixture App Server and live terminal endpoint.
+        let root = path.parent().unwrap().parent().unwrap().parent().unwrap();
+        let runtime = tempfile::Builder::new()
+            .prefix("ic-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket_dir = runtime.path().canonicalize().unwrap();
+        let process = attached["source"]["process"].clone();
+        let terminal_path =
+            socket_dir.join(format!("{}.fixture", process["pid"].as_u64().unwrap()));
+        let _terminal = UnixListener::bind(&terminal_path).unwrap();
+        let terminal = fs::symlink_metadata(&terminal_path).unwrap();
+        attached["terminal"] = json!({"binary":"/usr/bin/false", "socket_dir":socket_dir,"name":"fixture",
+            "process":process,"device":terminal.dev(),"inode":terminal.ino()});
+        attached["owner"] = json!("managed");
+        attached["source"]["profile"]["inherited"] = json!(false);
+        attached["source"]["tools"] = json!({"root":root,"session":session});
+        fs::write(&path, attached.to_string()).unwrap();
+        let tools_path = socket_dir.join("tools");
+        let tools = UnixListener::bind(&tools_path).unwrap();
+        tools.set_nonblocking(true).unwrap();
+        let socket = fs::symlink_metadata(&tools_path).unwrap();
+        let manifest_path = root.join("tools.json");
+        fs::write(
+            &manifest_path,
+            json!({"process":process,"socket":{
+                "locator":tools_path,"path":tools_path,"device":socket.dev(),"inode":socket.ino()
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        success(
+            bridge(config.path())
+                .args(["recover", session])
+                .output()
+                .unwrap(),
+        );
+        let attached = record(&path);
+
+        app.local_deny.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok((mut stream, _)) = tools.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut input = String::new();
+                BufReader::new(&stream).read_line(&mut input).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&input).unwrap()["name"],
+                    "irich_list"
+                );
+                writeln!(stream, "{{\"items\":[]}}").unwrap();
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "The idle local tool was discarded"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
         request(
             &attached,
             json!({"type":"dispatch","command":{
@@ -906,14 +1026,33 @@ mod codex {
             )["event"]["type"],
             "accepted"
         );
-        thread::sleep(Duration::from_millis(300));
-        assert!(
-            !app.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|call| call["method"] == "turn/interrupt")
-        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                tools.accept().is_err(),
+                "A tool was dispatched after the turn lost attribution"
+            );
+            let calls = app.calls.lock().unwrap();
+            assert!(!calls.iter().any(|call| call["method"] == "turn/interrupt"));
+            if [QUEUED_TOOL, DIRECT_TOOL].into_iter().all(|id| {
+                calls
+                    .iter()
+                    .any(|call| call["id"] == id && call["result"]["success"] == false)
+            }) {
+                assert!(
+                    calls
+                        .iter()
+                        .any(|call| call["id"] == IDLE_TOOL && call["result"]["success"] == true)
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Codex did not receive tool refusals"
+            );
+            drop(calls);
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn assert_exact_attachment(mode: ReplyMode) {
