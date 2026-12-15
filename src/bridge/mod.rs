@@ -153,10 +153,7 @@ impl BridgeCommand {
             return channel::serve(runtime);
         }
         let state = StateDir::open(profile)?;
-        let credentials = pair::Credentials {
-            state: &state,
-            profile,
-        };
+        let credentials = pair::Credentials::new(&state, profile)?;
         let value = match &self.action {
             Action::Doctor { agent } => doctor(&state, agent.as_deref())?,
             Action::Agent { command } => match command {

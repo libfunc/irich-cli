@@ -197,7 +197,14 @@ impl<'a> Api<'a> {
 }
 
 pub fn http_client(ca_cert: Option<&Path>) -> Result<Client> {
-    let mut builder = Client::builder()
+    build_http_client(Client::builder(), ca_cert)
+}
+
+pub(crate) fn build_http_client(
+    builder: reqwest::blocking::ClientBuilder,
+    ca_cert: Option<&Path>,
+) -> Result<Client> {
+    let mut builder = builder
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none());

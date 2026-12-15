@@ -147,6 +147,8 @@ pub(super) struct BridgeClient<'a> {
     pub state: &'a StateDir,
     pub http: Client,
     ca_cert: Option<&'a Path>,
+    #[cfg(debug_assertions)]
+    fixture: bool,
 }
 
 impl<'a> BridgeClient<'a> {
@@ -155,11 +157,27 @@ impl<'a> BridgeClient<'a> {
         state: &'a StateDir,
         ca_cert: Option<&'a Path>,
     ) -> Result<Self> {
+        #[cfg(debug_assertions)]
+        let fixture = pair::fixture_enabled(profile)?;
+        #[cfg(debug_assertions)]
+        let http = if fixture {
+            let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+            crate::api::build_http_client(
+                Client::builder().no_proxy().resolve("localhost", loopback),
+                ca_cert,
+            )?
+        } else {
+            http_client(ca_cert)?
+        };
+        #[cfg(not(debug_assertions))]
+        let http = http_client(ca_cert)?;
         Ok(Self {
             profile,
             state,
-            http: http_client(ca_cert)?,
+            http,
             ca_cert,
+            #[cfg(debug_assertions)]
+            fixture,
         })
     }
 
@@ -214,6 +232,8 @@ impl<'a> BridgeClient<'a> {
             .host_str()
             .ok_or_else(invalid_frame)?
             .trim_matches(['[', ']']);
+        #[cfg(debug_assertions)]
+        let host = if self.fixture { "127.0.0.1" } else { host };
         let stream = (host, port)
             .to_socket_addrs()
             .map_err(|_| transport())?

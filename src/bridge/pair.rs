@@ -27,6 +27,9 @@ pub(super) enum Storage {
     Keyring,
     #[cfg(target_os = "linux")]
     File,
+    #[cfg(debug_assertions)]
+    #[value(skip)]
+    TestFixture,
 }
 
 // Deliberately not Debug, Display or Serialize. Only the bridge uses the secret.
@@ -43,15 +46,25 @@ struct SavedDevice {
 }
 
 pub(super) struct Credentials<'a> {
-    pub state: &'a StateDir,
-    pub profile: &'a Profile,
+    state: &'a StateDir,
+    profile: &'a Profile,
+    #[cfg(debug_assertions)]
+    fixture: bool,
 }
 
-impl Credentials<'_> {
+impl<'a> Credentials<'a> {
+    pub fn new(state: &'a StateDir, profile: &'a Profile) -> Result<Self> {
+        Ok(Self {
+            state,
+            profile,
+            #[cfg(debug_assertions)]
+            fixture: fixture_enabled(profile)?,
+        })
+    }
+
     pub fn display(&self) -> Result<Value> {
-        let saved: Option<SavedDevice> =
-            journal::read_optional(&self.state.root.join("device.json"))?;
-        Ok(saved
+        Ok(self
+            .saved()?
             .map(|device| {
                 json!({
                     "device_id":device.id, "account":device.account, "storage":device.storage
@@ -61,6 +74,12 @@ impl Credentials<'_> {
     }
 
     pub fn save(&self, identity: &DeviceIdentity, account: String, storage: Storage) -> Result<()> {
+        #[cfg(debug_assertions)]
+        let storage = if self.fixture {
+            Storage::TestFixture
+        } else {
+            storage
+        };
         let saved = SavedDevice {
             id: identity.id.clone(),
             account,
@@ -75,19 +94,20 @@ impl Credentials<'_> {
             Storage::File => {
                 journal::save(&self.state.root.join("device.secret"), &identity.secret)?
             }
+            #[cfg(debug_assertions)]
+            Storage::TestFixture => journal::save(&self.fixture_path(), &identity.secret)?,
         }
         journal::save(&self.state.root.join("device.json"), &saved)
     }
 
     pub fn load(&self) -> Result<DeviceIdentity> {
-        let saved: SavedDevice = journal::read_optional(&self.state.root.join("device.json"))?
-            .ok_or_else(|| {
-                Error::new(
-                    3,
-                    "pairing_required",
-                    "Run irich bridge pair for this profile and origin.",
-                )
-            })?;
+        let saved = self.saved()?.ok_or_else(|| {
+            Error::new(
+                3,
+                "pairing_required",
+                "Run irich bridge pair for this profile and origin.",
+            )
+        })?;
         let secret: String = match saved.storage {
             Storage::Keyring => self
                 .entry()?
@@ -96,6 +116,10 @@ impl Credentials<'_> {
             #[cfg(target_os = "linux")]
             Storage::File => journal::read_optional(&self.state.root.join("device.secret"))?
                 .ok_or_else(credential_error)?,
+            #[cfg(debug_assertions)]
+            Storage::TestFixture => {
+                journal::read_optional(&self.fixture_path())?.ok_or_else(credential_error)?
+            }
         };
         if !secret_valid(&secret) || !journal::valid_id(&saved.id) {
             return Err(credential_error());
@@ -107,8 +131,7 @@ impl Credentials<'_> {
     }
 
     pub fn clear(&self) -> Result<()> {
-        let metadata = self.state.root.join("device.json");
-        let Some(saved) = journal::read_optional::<SavedDevice>(&metadata)? else {
+        let Some(saved) = self.saved()? else {
             return Ok(());
         };
         match saved.storage {
@@ -118,13 +141,53 @@ impl Credentials<'_> {
             },
             #[cfg(target_os = "linux")]
             Storage::File => remove(&self.state.root.join("device.secret"))?,
+            #[cfg(debug_assertions)]
+            Storage::TestFixture => remove(&self.fixture_path())?,
         }
-        remove(&metadata)
+        remove(&self.state.root.join("device.json"))
+    }
+
+    fn saved(&self) -> Result<Option<SavedDevice>> {
+        let saved: Option<SavedDevice> =
+            journal::read_optional(&self.state.root.join("device.json"))?;
+        #[cfg(debug_assertions)]
+        if let Some(device) = &saved
+            && self.fixture != matches!(device.storage, Storage::TestFixture)
+        {
+            return Err(credential_error());
+        }
+        Ok(saved)
     }
 
     fn entry(&self) -> Result<Entry> {
         let (_, _, key) = self.profile.bridge_location();
         Entry::new("rich.i.cli.connected-device", &key).map_err(|_| credential_error())
+    }
+
+    #[cfg(debug_assertions)]
+    fn fixture_path(&self) -> std::path::PathBuf {
+        self.state.root.join("connected-test-device.secret")
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn fixture_enabled(profile: &Profile) -> Result<bool> {
+    let Some(opt_in) = std::env::var_os("IRICH_CONNECTED_TEST_VAULT") else {
+        return Ok(false);
+    };
+    let (_, name, _) = profile.bridge_location();
+    if opt_in == "1"
+        && name
+            .strip_prefix("connected-test-")
+            .is_some_and(|suffix| !suffix.is_empty())
+        && profile.origin.scheme() == "https"
+        && profile.origin.host_str() == Some("localhost")
+        && std::env::var_os("IRICH_CONFIG_DIR")
+            .is_some_and(|dir| std::path::Path::new(&dir).is_absolute())
+    {
+        Ok(true)
+    } else {
+        Err(credential_error())
     }
 }
 

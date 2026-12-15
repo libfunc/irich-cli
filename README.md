@@ -115,9 +115,26 @@ Managed Codex installs app-server tools on a single identified thread. The bridg
 
 The **i.rich only** profile is available for a new managed Codex conversation using the verified Codex 0.177.4 and `gpt-5.4` combination in a dedicated private Codex profile. Configure the pair locally with `--profile-mode irich-only --model gpt-5.4`. The bridge checks the effective tool configuration, isolated working directory, read-only sandbox, disabled network access and empty external MCP inventory before the conversation becomes ready. The model receives i.rich tools plus the built-in ability to ask the owner a question in the original terminal and to finish its reply. This profile excludes local shell, file, plugin and unrelated MCP tools. Claude Code's i.rich only profile is unavailable. In Claude Code 2.1.331 the strict MCP option excludes an installed plugin's MCP server. The explicit raw MCP configuration can keep the tool inventory restricted, while standard Channels requires an approved plugin.
 
-Use **Share tab** in i.rich to bind one tab to a chat. Route and grant changes expire earlier tab requests. Browser actions and server tools use their respective grants. Only the safe result leaves the native tool process.
+Use **Share tab** in i.rich to bind one tab to a chat. A route change or unbind invalidates ordinary results from the prior route. The caller can still receive a relay receipt with confirmed step indexes or an unknown outcome. Check the action's outcome before repeating it. Browser actions and server tools use their respective grants.
 
 For a local calculation, allocate an output using the i.rich file tool, write the CSV, JSONL or Parquet to that file, then register the allocation ID. The owner must request upload in the website chat, either in that turn or a later turn of the same connection. The bridge verifies the stored bytes and sends them using a one-use server permit. A subsequent chat can read workspace files locally if its profile permits that access. Upload authorization remains tied to the original chat and calculation. Workspace input and output files remain on the device after disconnect or deletion of an i.rich chat.
+
+### Local acceptance fixture
+
+Capture the debug executable path from this repository.
+
+```sh
+CLI_BIN=$(CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --test bridge_wire print_connected_test_cli -- --ignored --nocapture \
+    | sed -n '/^\/.*\/irich$/p')
+```
+
+Run the live fixture from the i.rich `front/` directory.
+
+```sh
+IRICH_CONNECTED_TEST_CLI="$CLI_BIN" bash scripts/account-live.sh
+```
+
+The local fixture opts in with `IRICH_CONNECTED_TEST_VAULT=1`, an absolute temporary `IRICH_CONFIG_DIR`, a `connected-test-…` profile and an `https://localhost:<port>` origin. Bridge HTTP and WSS connect directly to IPv4 loopback with normal TLS validation. Pairing writes the fixture credential to owner-only state under the temporary configuration directory. Use the same settings for `bridge run` and `bridge unpair`. Release builds use the regular device credential stores.
 
 ## Local Claude Code bridge
 

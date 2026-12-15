@@ -24,9 +24,47 @@ fn cli_command(dir: &Path, origin: &str, profile: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_irich"));
     command
         .env_remove("IRICH_TEST_SESSION_URL")
+        .env_remove("IRICH_CONNECTED_TEST_VAULT")
         .env("IRICH_CONFIG_DIR", dir)
         .args(["--origin", origin, "--profile", profile, "--json", "bridge"]);
     command
+}
+
+#[test]
+#[ignore = "Prints the debug CLI binary path for the i.rich live acceptance harness"]
+#[cfg(debug_assertions)]
+fn print_connected_test_cli() {
+    println!("{}", env!("CARGO_BIN_EXE_irich"));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn connected_test_vault_requires_an_isolated_localhost_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    for (origin, profile, opt_in) in [
+        ("https://i.rich", "connected-test-wire", "1"),
+        ("https://localhost:8443", "default", "1"),
+        ("https://localhost:8443", "connected-test-wire", "false"),
+    ] {
+        let output = cli_command(dir.path(), origin, profile)
+            .env("IRICH_CONNECTED_TEST_VAULT", opt_in)
+            .arg("status")
+            .output()
+            .unwrap();
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap_or_else(|_| {
+            panic!("{origin} {profile} accepted an invalid fixture configuration")
+        });
+        assert_eq!(error["code"], "credential_store_unavailable");
+    }
+
+    let origin = "https://localhost:8443";
+    let profile = "connected-test-wire";
+    let output = cli_command(dir.path(), origin, profile)
+        .env("IRICH_CONNECTED_TEST_VAULT", "1")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
 }
 
 #[cfg(target_os = "linux")]
