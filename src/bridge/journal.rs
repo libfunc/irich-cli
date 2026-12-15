@@ -180,6 +180,8 @@ impl SessionRecord {
 pub struct Offer {
     pub id: String,
     pub context: JournalContext,
+    #[serde(default)]
+    pub device_id: Option<String>,
     pub agent_id: String,
     pub profile_revision: u64,
     pub expires_at: u64,

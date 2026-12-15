@@ -73,6 +73,10 @@ impl<'a> Credentials<'a> {
             .unwrap_or(Value::Null))
     }
 
+    pub fn device_id(&self) -> Result<Option<String>> {
+        Ok(self.saved()?.map(|device| device.id))
+    }
+
     pub fn save(&self, identity: &DeviceIdentity, account: String, storage: Storage) -> Result<()> {
         #[cfg(debug_assertions)]
         let storage = if self.fixture {

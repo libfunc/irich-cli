@@ -564,6 +564,40 @@ mod codex {
             .unwrap()
     }
 
+    #[test]
+    fn shares_remember_the_device_that_was_paired_when_verified() {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let app = App::spawn(ReplyMode::Normal);
+        add(config.path(), workspace.path(), &app.home);
+        let root = fs::read_dir(config.path().join("bridge"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let share_record = || {
+            let offer = success(share(config.path(), &app.socket, REQUESTED));
+            record(
+                &root
+                    .join("offers")
+                    .join(format!("{}.json", offer["id"].as_str().unwrap())),
+            )
+        };
+        let local = share_record();
+        assert!(local["device_id"].is_null());
+        for device in [COMMAND, TURN] {
+            let metadata = root.join("device.json");
+            fs::write(
+                &metadata,
+                json!({"id": device, "account":"fixture", "storage":"keyring"}).to_string(),
+            )
+            .unwrap();
+            fs::set_permissions(&metadata, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(share_record()["device_id"], device);
+        }
+    }
+
     struct ExternalConnection<'a> {
         config: &'a Path,
         id: &'a str,

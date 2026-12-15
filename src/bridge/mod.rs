@@ -169,7 +169,12 @@ impl BridgeCommand {
                 thread,
                 socket,
             } => {
-                let offer = state.share(&state.agent(agent)?, socket, thread)?;
+                let offer = state.share(
+                    &state.agent(agent)?,
+                    socket,
+                    thread,
+                    credentials.device_id()?,
+                )?;
                 offer_summary(&offer)
             }
             Action::Pair {

@@ -420,13 +420,20 @@ pub fn local_binding(agent: &AgentConfig) -> Result<Binding> {
 }
 
 impl StateDir {
-    pub fn share(&self, agent: &AgentConfig, path: &Path, thread: &str) -> Result<Offer> {
+    pub fn share(
+        &self,
+        agent: &AgentConfig,
+        path: &Path,
+        thread: &str,
+        device_id: Option<String>,
+    ) -> Result<Offer> {
         let source = adapters::for_harness(agent.harness)?.verify_source(agent, path, thread)?;
         let folder = self.root.join("offers");
         journal::private_dir(&folder)?;
         let offer = Offer {
             id: journal::random_id()?,
             context: self.context.clone(),
+            device_id,
             agent_id: agent.id.clone(),
             profile_revision: agent.revision,
             expires_at: unix_now()? + OFFER_TTL,
@@ -454,7 +461,12 @@ impl StateDir {
         }
         let path = folder.join(format!("{offer_id}.json"));
         let offer: Offer = journal::read_optional(&path)?.ok_or_else(offer_unavailable)?;
-        if offer.id != offer_id || offer.context != self.context || offer.expires_at <= unix_now()?
+        if offer.id != offer_id
+            || offer.context != self.context
+            || offer.expires_at <= unix_now()?
+            || binding.as_ref().is_some_and(|binding| {
+                offer.device_id.as_deref() != Some(binding.device_id.as_str())
+            })
         {
             return Err(offer_unavailable());
         }

@@ -597,7 +597,7 @@ fn publish_catalog(
         socket.send(&frame)?;
     }
     for offer in state.offers()? {
-        if known_offers.contains(&offer.id) {
+        if offer.device_id.as_deref() != Some(&journal.device) || known_offers.contains(&offer.id) {
             continue;
         }
         let timestamp = time::OffsetDateTime::from_unix_timestamp(offer.expires_at as i64)
@@ -863,6 +863,7 @@ fn apply(
                         .into_iter()
                         .find(|candidate| {
                             candidate.id == offer
+                                && candidate.device_id.as_deref() == Some(device)
                                 && candidate.agent_id == agent.id
                                 && candidate.profile_revision == agent.revision
                         })
