@@ -49,6 +49,13 @@
         "$ref": "#/$defs/ObservationCoverage"
       }
     },
+    "observed_at": {
+      "description": "Observation time for file data or the original SQL run time, when authorized.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "parameters": {
       "type": [
         "object",
