@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, BufReader, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -12,7 +12,9 @@ use crate::api::{Error, Result};
 
 use super::{
     adapters::{AttachSpec, Source},
+    approvals::ApprovalOutcome,
     config::AgentConfig,
+    delivery::Deliveries,
     terminal::{ProcessIdentity, SocketIdentity, TerminalTarget, owner_uid},
 };
 
@@ -76,7 +78,7 @@ pub struct PendingCommand {
     pub harness_turn_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordedOutcome {
     Accepted,
@@ -87,6 +89,12 @@ pub enum RecordedOutcome {
     Revoked,
     ContinueInTerminal,
     Stopped,
+    ApprovalResolved {
+        turn_id: String,
+        request_id: String,
+        request_fingerprint: String,
+        status: ApprovalOutcome,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -122,6 +130,10 @@ pub struct SessionRecord {
     pub last_confirmed_position: u64,
     #[serde(default)]
     pub last_emitted_position: u64,
+    #[serde(default)]
+    pub deliveries: Deliveries,
+    #[serde(skip)]
+    pub local_path: Option<PathBuf>,
     pub pending: Option<PendingCommand>,
     pub pending_approval: Option<PendingApproval>,
     #[serde(default)]
@@ -134,7 +146,7 @@ pub struct SessionRecord {
 
 impl SessionRecord {
     pub fn load(path: &Path) -> Result<Self> {
-        let record: Self = read_optional(path)?.ok_or_else(|| {
+        let mut record: Self = read_optional(path)?.ok_or_else(|| {
             Error::new(
                 5,
                 "session_not_found",
@@ -148,6 +160,7 @@ impl SessionRecord {
                 "The local session format is incompatible.",
             ));
         }
+        record.local_path = Some(path.to_owned());
         Ok(record)
     }
 
@@ -241,7 +254,7 @@ pub fn read_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         Err(_) => return Err(Error::local("Could not read private bridge state.")),
     };
     checked_file(&file)?;
-    serde_json::from_reader(file)
+    serde_json::from_reader(BufReader::new(file))
         .map(Some)
         .map_err(|_| Error::local("Private bridge state has an invalid format."))
 }
@@ -264,8 +277,14 @@ pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
         .ok_or_else(|| Error::local("No bridge directory was selected."))?;
     let mut file = tempfile::NamedTempFile::new_in(parent)
         .map_err(|_| Error::local("Could not prepare private bridge state."))?;
-    serde_json::to_writer(&mut file, value)
-        .map_err(|_| Error::local("Could not encode bridge state."))?;
+    {
+        let mut buffered = BufWriter::new(file.as_file_mut());
+        serde_json::to_writer(&mut buffered, value)
+            .map_err(|_| Error::local("Could not encode bridge state."))?;
+        buffered
+            .flush()
+            .map_err(|_| Error::local("Could not flush bridge state."))?;
+    }
     file.as_file()
         .sync_all()
         .map_err(|_| Error::local("Could not flush bridge state."))?;

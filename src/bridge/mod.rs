@@ -252,7 +252,7 @@ fn session_summary(state: &StateDir, record: &SessionRecord) -> Value {
     };
     let outcome_unknown = record.pending.as_ref().is_some_and(|pending| {
         pending.stage == journal::CommandStage::OutcomeUnknown || stage == Stage::ReconnectRequired
-    });
+    }) || record.deliveries.has_unacknowledged_outcome_unknown();
     json!({
         "session_id": record.binding.session_id,
         "agent_id": record.binding.agent_id,
@@ -275,7 +275,17 @@ fn lifecycle(state: &StateDir, session_id: &str, disconnect: bool) -> Result<Val
     if record.stage == stage {
         return Ok(session_summary(state, &record));
     }
-    let host = state.recover_host(session_id)?;
+    let host = state.recover_host(session_id).or_else(|error| {
+        if record
+            .control
+            .as_ref()
+            .is_some_and(|control| control.process.is_live())
+        {
+            Ok(SessionHost::from_record(record))
+        } else {
+            Err(error)
+        }
+    })?;
     let id = journal::random_id()?;
     if disconnect {
         host.dispatch(SessionCommand::Disconnect { id })?;

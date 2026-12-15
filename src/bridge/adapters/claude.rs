@@ -153,6 +153,9 @@ impl Adapter for Claude {
             &source.thread_id,
         )?;
         endpoint.inspect()?;
+        if !matches!(endpoint.call(Action::Detach)?, Reply::Detached) {
+            return Err(channel::unavailable());
+        }
         if source
             .profile
             .as_ref()

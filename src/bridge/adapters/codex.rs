@@ -888,7 +888,10 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                     let _ = outgoing.send(AdapterEvent::Busy);
                 }
                 Ok(AdapterCommand::Interrupt { turn_id }) => {
-                    if let Some(turn) = active.as_mut().filter(|turn| turn.id == turn_id) {
+                    if let Some(turn) = active
+                        .as_mut()
+                        .filter(|turn| turn.id == turn_id && turn.is_remote())
+                    {
                         let result = rpc.request_with(
                             "turn/interrupt",
                             json!({"threadId":thread_id,"turnId":turn_id}),
@@ -912,7 +915,7 @@ fn run_adapter(mut rpc: Rpc, source: Source, mut owned: Option<OwnedProcesses>) 
                 }) => {
                     if let Some(response) = active
                         .as_mut()
-                        .filter(|turn| turn.id == turn_id && !turn.contaminated)
+                        .filter(|turn| turn.id == turn_id && turn.is_remote())
                         .and_then(|turn| turn.approval.as_mut())
                         .and_then(|approval| approval.answer(&request_id, decision))
                         && rpc.write(response).is_err()
@@ -1276,6 +1279,10 @@ impl TurnEvent {
 }
 
 impl Turn {
+    fn is_remote(&self) -> bool {
+        self.received_remote_input && !self.contaminated
+    }
+
     fn apply(&mut self, event: TurnEvent, outgoing: &SyncSender<AdapterEvent>) {
         if self.finished {
             return;
@@ -1302,8 +1309,7 @@ impl Turn {
                 }
             }
             TurnDetail::Approval(request) => {
-                if self.received_remote_input
-                    && !self.contaminated
+                if self.is_remote()
                     && self.approval.is_none()
                     && let Ok(approval) = request.open(&self.id)
                 {
@@ -1328,7 +1334,7 @@ impl Turn {
             TurnDetail::Completed(status) => {
                 self.finished = true;
                 self.close_approval(outgoing);
-                if !self.received_remote_input || self.contaminated {
+                if !self.is_remote() {
                     let _ = outgoing.send(AdapterEvent::OutcomeUnknown);
                     return;
                 }

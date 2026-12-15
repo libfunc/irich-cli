@@ -2,10 +2,14 @@ use std::{collections::VecDeque, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-use super::{journal::SessionRecord, session::SessionEvent};
+use super::{
+    journal::{RecordedOutcome, SessionRecord},
+    session::SessionEvent,
+};
 use crate::api::{Error, Result};
 
 const MAX_BUFFERED_EVENTS: usize = 16;
+const PAUSE_AT: usize = MAX_BUFFERED_EVENTS - 4;
 const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024 - 128;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -14,31 +18,43 @@ pub struct Delivery {
     pub event: SessionEvent,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct Deliveries {
     pending: VecDeque<Delivery>,
 }
 
 impl Deliveries {
-    pub fn push(
-        &mut self,
-        record: &mut SessionRecord,
-        path: &Path,
-        event: SessionEvent,
-    ) -> Result<()> {
+    fn push(&mut self, position: u64, event: SessionEvent) -> Result<()> {
         if self.pending.len() >= MAX_BUFFERED_EVENTS {
             return Err(Error::local("The local delivery queue is full."));
         }
-        let position = record
-            .last_emitted_position
-            .max(record.last_confirmed_position)
-            .checked_add(1)
-            .ok_or_else(|| Error::local("The local delivery sequence is exhausted."))?;
-        record.last_emitted_position = position;
-        // A successor may have lost an in-memory event. It must never reuse its position.
-        record.save(path)?;
-        self.pending.push_back(Delivery { position, event });
+        let entry = Delivery { position, event };
+        if serde_json::to_vec(&entry)
+            .map_err(|_| Error::protocol("Could not encode a local event."))?
+            .len()
+            + 1
+            > MAX_BATCH_BYTES
+        {
+            return Err(Error::protocol("A local event exceeds its delivery limit."));
+        }
+        self.pending.push_back(entry);
         Ok(())
+    }
+
+    pub fn should_pause(&self) -> bool {
+        self.pending.len() >= PAUSE_AT
+    }
+
+    pub fn has_pause_notice(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|delivery| matches!(delivery.event, SessionEvent::DeliveryPaused))
+    }
+
+    pub fn has_unacknowledged_outcome_unknown(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|delivery| matches!(delivery.event, SessionEvent::OutcomeUnknown { .. }))
     }
 
     pub fn batch(&self) -> Result<Vec<Delivery>> {
@@ -68,7 +84,7 @@ impl Deliveries {
             .map(|delivery| &delivery.event)
     }
 
-    pub fn discard_through(&mut self, position: u64) {
+    fn discard_through(&mut self, position: u64) {
         while self
             .pending
             .front()
@@ -90,5 +106,51 @@ impl Deliveries {
                 _ => false,
             })
             .map(|delivery| delivery.event.clone())
+    }
+}
+
+impl SessionRecord {
+    pub fn enqueue(&mut self, path: &Path, event: SessionEvent) -> Result<()> {
+        let position = self
+            .last_emitted_position
+            .max(self.last_confirmed_position)
+            .checked_add(1)
+            .ok_or_else(|| Error::local("The local delivery sequence is exhausted."))?;
+        self.deliveries.push(position, event)?;
+        self.last_emitted_position = position;
+        // The decision, turn stage, position and its event are committed together.
+        self.save(path)
+    }
+
+    pub fn acknowledge(&mut self, path: &Path, position: u64) -> Result<()> {
+        if position <= self.last_confirmed_position {
+            return Ok(());
+        }
+        if position > self.last_emitted_position {
+            return Err(Error::protocol(
+                "The local delivery position does not exist.",
+            ));
+        }
+        let mut next = self.clone();
+        for event in self.deliveries.until(position) {
+            let (id, outcome) = match event {
+                SessionEvent::Completed { id, .. } => (id, RecordedOutcome::Completed),
+                SessionEvent::Busy { id } => (id, RecordedOutcome::Busy),
+                _ => continue,
+            };
+            next.command_outcomes.insert(id.clone(), outcome);
+            if next
+                .pending
+                .as_ref()
+                .is_some_and(|pending| &pending.id == id)
+            {
+                next.pending = None;
+            }
+        }
+        next.last_confirmed_position = position;
+        next.deliveries.discard_through(position);
+        next.save(path)?;
+        *self = next;
+        Ok(())
     }
 }

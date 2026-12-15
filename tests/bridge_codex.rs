@@ -95,7 +95,7 @@ mod codex {
             net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
-        process::Output,
+        process::{Command, Output},
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
@@ -120,6 +120,7 @@ mod codex {
         AutoStart,
         ReceiptLimit,
         Approval,
+        Contaminated,
     }
 
     fn limited_reply() -> String {
@@ -296,6 +297,19 @@ mod codex {
                     for notification in notifications {
                         ws.send(Message::text(notification.to_string())).unwrap();
                     }
+                    if mode == ReplyMode::Contaminated {
+                        ws.send(Message::text(
+                            event(
+                                "item/completed",
+                                json!({
+                                    "threadId":REQUESTED,"turnId":REMOTE,
+                                    "item":{"id":"terminal-input","type":"userMessage"}
+                                }),
+                            )
+                            .to_string(),
+                        ))
+                        .unwrap();
+                    }
                     if mode != ReplyMode::ReceiptLimit {
                         let chunk = event(
                             "item/agentMessage/delta",
@@ -326,6 +340,7 @@ mod codex {
                     }
                     json!({"turn":{"id":REMOTE,"status":"inProgress"}})
                 }
+                "turn/interrupt" => json!({}),
                 _ => panic!("Unexpected RPC {method}"),
             };
             let reply = if mode == ReplyMode::AutoStart && method == "thread/queue/start" {
@@ -335,6 +350,9 @@ mod codex {
             };
             ws.send(Message::text(reply.to_string())).unwrap();
             if method == "thread/queue/start" {
+                if mode == ReplyMode::Contaminated {
+                    continue;
+                }
                 if mode != ReplyMode::ReceiptLimit {
                     let chunk = event(
                         "item/agentMessage/delta",
@@ -552,7 +570,8 @@ mod codex {
                 config: config.path(),
                 id,
             };
-            let attached = record(&record_path(config.path(), id));
+            let path = record_path(config.path(), id);
+            let attached = record(&path);
             let submission = request(
                 &attached,
                 json!({"type":"dispatch","command":{
@@ -592,7 +611,41 @@ mod codex {
                 resolved["event"]["status"],
                 if local_wins { "denied" } else { "allowed" }
             );
-            let _ = request(&attached, decide);
+            if local_wins {
+                let _ = request(&attached, decide);
+            } else {
+                let pid = attached["control"]["process"]["pid"].as_u64().unwrap();
+                assert!(
+                    Command::new("/bin/kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                success(
+                    bridge(config.path())
+                        .args(["recover", id])
+                        .output()
+                        .unwrap(),
+                );
+                let recovered = record(&path);
+                let events = poll_until(&recovered, "approval_resolved");
+                let spooled = events["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["event"]["type"] == "approval_resolved")
+                    .unwrap();
+                assert_eq!(spooled, resolved);
+                let replay = request(&recovered, decide.clone());
+                assert_eq!(replay["event"], resolved["event"]);
+                let ack = request(
+                    &recovered,
+                    json!({"type":"poll","ack":resolved["position"]}),
+                );
+                assert_eq!(ack["type"], "events");
+                assert_eq!(request(&recovered, decide)["event"], resolved["event"]);
+            }
             let calls = app.calls.lock().unwrap();
             assert!(
                 calls
@@ -603,6 +656,51 @@ mod codex {
             );
             assert!(!calls.iter().any(|call| call["id"] == NATIVE_APPROVAL + 1));
         }
+    }
+
+    #[test]
+    fn does_not_interrupt_a_turn_with_local_input() {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let app = App::spawn(ReplyMode::Contaminated);
+        add(config.path(), workspace.path(), &app.home);
+        let offer = success(share(config.path(), &app.socket, REQUESTED));
+        let attached = success(
+            bridge(config.path())
+                .args(["connect", offer["id"].as_str().unwrap()])
+                .output()
+                .unwrap(),
+        );
+        let session = attached["session_id"].as_str().unwrap();
+        let _cleanup = ExternalConnection {
+            config: config.path(),
+            id: session,
+        };
+        let attached = record(&record_path(config.path(), session));
+        request(
+            &attached,
+            json!({"type":"dispatch","command":{
+                "type":"send","id":COMMAND,"turn_id":TURN,"text":"attributed prompt"
+            }}),
+        );
+        poll_until(&attached, "started");
+        assert_eq!(
+            request(
+                &attached,
+                json!({"type":"dispatch","command":{
+                    "type":"interrupt","id":DECISION,"turn_id":TURN
+                }})
+            )["event"]["type"],
+            "accepted"
+        );
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !app.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call["method"] == "turn/interrupt")
+        );
     }
 
     fn assert_exact_attachment(mode: ReplyMode) {
@@ -770,6 +868,23 @@ mod codex {
         let current = success(bridge(config.path()).arg("status").output().unwrap());
         assert_eq!(current["sessions"][0]["state"], "reconnect_required");
         assert_eq!(current["sessions"][0]["outcome_unknown"], true);
+        let repaired = success(
+            bridge(config.path())
+                .args(["recover", id])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(repaired["state"], "ready");
+        let repaired_record = record(&path);
+        assert_eq!(
+            repaired_record["control"], attached["control"],
+            "same worker"
+        );
+        assert_eq!(
+            repaired_record["source"], attached["source"],
+            "same native source"
+        );
+        assert!(repaired_record["pending"].is_null());
         assert_eq!(
             external
                 .calls
