@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchQuotaView",
+  "type": "object",
+  "properties": {
+    "current": {
+      "$ref": "#/$defs/ResearchUsage"
+    },
+    "limit": {
+      "$ref": "#/$defs/ResearchUsage"
+    }
+  },
+  "required": [
+    "current",
+    "limit"
+  ],
+  "$defs": {
+    "ResearchUsage": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "datasets": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "datasets",
+        "bytes"
+      ]
+    }
+  }
+}

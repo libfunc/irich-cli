@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HistoryBackfillStatus",
+  "type": "object",
+  "properties": {
+    "created_at": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "id": {
+      "type": "string"
+    },
+    "pages_committed": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "pages_reserved": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "remaining_pages": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "state": {
+      "$ref": "#/$defs/HistoryJobState"
+    },
+    "updated_at": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "wallets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/HistoryWalletProgress"
+      }
+    },
+    "window": {
+      "$ref": "#/$defs/HistoryWindow"
+    }
+  },
+  "required": [
+    "id",
+    "state",
+    "window",
+    "wallets",
+    "pages_reserved",
+    "pages_committed",
+    "remaining_pages",
+    "created_at",
+    "updated_at"
+  ],
+  "$defs": {
+    "HistoryJobState": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "complete",
+        "partial",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "HistoryWalletProgress": {
+      "type": "object",
+      "properties": {
+        "archive_exhausted": {
+          "type": "boolean"
+        },
+        "pages": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reached_at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "wallet": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "wallet",
+        "pages",
+        "archive_exhausted",
+        "reasons"
+      ]
+    },
+    "HistoryWindow": {
+      "description": "A group of Solana wallets and inclusive UTC dates in YYYY-MM-DD format.",
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string"
+        },
+        "wallets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "wallets",
+        "start",
+        "end"
+      ]
+    }
+  }
+}

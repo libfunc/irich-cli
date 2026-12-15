@@ -1,0 +1,278 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ImportCommand",
+  "description": "Commit echoes the CSV null rule from inspection. Standard CSV defaults to\nan empty marker. The i.rich dialect also uses an empty echo.",
+  "type": "object",
+  "properties": {
+    "confirm_schema": {
+      "type": "boolean",
+      "default": false
+    },
+    "csv_null": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": ""
+    },
+    "expected_revision": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "mode": {
+      "$ref": "#/$defs/ImportMode"
+    },
+    "operation_id": {
+      "type": "string"
+    },
+    "provenance": {
+      "$ref": "#/$defs/ImportProvenance",
+      "default": {
+        "coverage": [],
+        "methodology": "",
+        "observed_at": null,
+        "source": ""
+      }
+    },
+    "schema": {
+      "$ref": "#/$defs/DataSchema"
+    },
+    "target": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ResearchRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "title": {
+      "type": "string"
+    },
+    "upload": {
+      "$ref": "#/$defs/UploadId"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "upload",
+    "operation_id",
+    "expected_revision",
+    "schema",
+    "title",
+    "mode"
+  ],
+  "$defs": {
+    "ColumnSpec": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "nullable": {
+          "type": "boolean"
+        },
+        "sensitive": {
+          "type": "boolean",
+          "default": false
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "value_type": {
+          "$ref": "#/$defs/ValueType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value_type",
+        "nullable"
+      ]
+    },
+    "DataSchema": {
+      "type": "object",
+      "properties": {
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ColumnSpec"
+          }
+        },
+        "key": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "columns"
+      ]
+    },
+    "ImportExportSource": {
+      "description": "A known exported projection contributing to the uploaded data.",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reference": {
+          "$ref": "#/$defs/ResearchRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "columns"
+      ]
+    },
+    "ImportMode": {
+      "type": "string",
+      "enum": [
+        "create",
+        "replace",
+        "append",
+        "upsert"
+      ]
+    },
+    "ImportProvenance": {
+      "description": "Author-provided context for the completed table.",
+      "type": "object",
+      "properties": {
+        "coverage": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "exports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ImportExportSource"
+          }
+        },
+        "methodology": {
+          "type": "string",
+          "default": ""
+        },
+        "observed_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "source": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResearchRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "query"
+            },
+            "version": {
+              "$ref": "#/$defs/VersionSelector"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "version"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "dataset"
+            },
+            "version": {
+              "$ref": "#/$defs/VersionSelector"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "version"
+          ]
+        }
+      ]
+    },
+    "UploadId": {
+      "description": "A server-generated handle to a private, temporary upload.",
+      "type": "string"
+    },
+    "ValueType": {
+      "type": "string",
+      "enum": [
+        "text",
+        "date",
+        "timestamp",
+        "address",
+        "mint",
+        "bool",
+        "address_group",
+        "string_list",
+        "int64",
+        "u_int64",
+        "decimal",
+        "float64"
+      ]
+    },
+    "VersionSelector": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "latest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "version"
+          ]
+        }
+      ]
+    }
+  }
+}

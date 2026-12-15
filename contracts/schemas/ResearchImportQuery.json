@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchImportQuery",
+  "type": "object",
+  "properties": {
+    "csv_dialect": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ResearchCsvDialect"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "csv_null": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "csv_preserve_empty": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "format": {
+      "$ref": "#/$defs/ResearchFileFormat"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "format"
+  ],
+  "$defs": {
+    "ResearchCsvDialect": {
+      "type": "string",
+      "enum": [
+        "standard",
+        "irich"
+      ]
+    },
+    "ResearchFileFormat": {
+      "type": "string",
+      "enum": [
+        "csv",
+        "jsonl",
+        "parquet"
+      ]
+    }
+  }
+}

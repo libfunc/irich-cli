@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchVisibilityRequest",
+  "type": "object",
+  "properties": {
+    "confirmed": {
+      "type": "boolean"
+    },
+    "expected_revision": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "reference": {
+      "$ref": "#/$defs/ResearchRef"
+    },
+    "visibility": {
+      "$ref": "#/$defs/Visibility"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "reference",
+    "expected_revision",
+    "visibility",
+    "confirmed"
+  ],
+  "$defs": {
+    "ResearchRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "query"
+            },
+            "version": {
+              "$ref": "#/$defs/VersionSelector"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "version"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "dataset"
+            },
+            "version": {
+              "$ref": "#/$defs/VersionSelector"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "version"
+          ]
+        }
+      ]
+    },
+    "VersionSelector": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "latest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "version"
+          ]
+        }
+      ]
+    },
+    "Visibility": {
+      "description": "The audience of a definition, from narrowest to broadest.",
+      "type": "string",
+      "enum": [
+        "private",
+        "unlisted",
+        "public"
+      ]
+    }
+  }
+}

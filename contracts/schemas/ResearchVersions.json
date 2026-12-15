@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchVersions",
+  "type": "object",
+  "properties": {
+    "next_before": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "versions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/VersionInfo"
+      }
+    }
+  },
+  "required": [
+    "versions"
+  ],
+  "$defs": {
+    "VersionInfo": {
+      "type": "object",
+      "properties": {
+        "pinned": {
+          "type": "boolean"
+        },
+        "references": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "version",
+        "pinned",
+        "references"
+      ]
+    }
+  }
+}

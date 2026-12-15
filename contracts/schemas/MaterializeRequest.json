@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MaterializeRequest",
+  "type": "object",
+  "properties": {
+    "confirm_partial": {
+      "type": "boolean",
+      "default": false
+    },
+    "operation_id": {
+      "type": "string"
+    },
+    "run_id": {
+      "$ref": "#/$defs/RunId"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "title",
+    "operation_id"
+  ],
+  "$defs": {
+    "RunId": {
+      "description": "A run identifier carries no authority to access a result.",
+      "type": "string"
+    }
+  }
+}

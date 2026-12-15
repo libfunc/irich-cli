@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LibraryQuery",
+  "type": "object",
+  "properties": {
+    "cursor": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "kind": {
+      "$ref": "#/$defs/ResourceKind"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "kind"
+  ],
+  "$defs": {
+    "ResourceKind": {
+      "type": "string",
+      "enum": [
+        "board",
+        "list",
+        "query",
+        "dataset"
+      ]
+    }
+  }
+}

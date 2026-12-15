@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchDeleteRequest",
+  "type": "object",
+  "properties": {
+    "confirmed": {
+      "type": "boolean"
+    },
+    "expected_revision": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "expected_revision",
+    "confirmed"
+  ]
+}

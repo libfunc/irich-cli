@@ -1,0 +1,110 @@
+# i.rich CLI
+
+`irich` runs Research SQL, works with versioned Datasets, and requests wallet history from the i.rich service. It uses the [public Research HTTP contract](contracts/README.md).
+
+## Installation and connection
+
+Install from this checkout with Rust and Cargo.
+
+```sh
+cargo install --locked --path /path/to/irich-cli
+irich login
+irich whoami --json
+```
+
+Login opens the i.rich consent screen in a browser. Select the permissions needed by your workflow. Query execution uses `queries.read` and `queries.run`, saved definitions use `queries.write`, Datasets use `datasets.read` and `datasets.write`, and backfills use `history.backfill`. Sensitive data has a separate `datasets.sensitive` permission. The service checks every request against the current grant and the source's rights.
+
+The CLI uses a temporary IPv4 loopback callback and PKCE S256. Use `login --no-browser` to open the printed URL manually. Credentials live in macOS Keychain, Windows Credential Manager or a Secret Service on compatible Linux desktop sessions. The CLI reports an error if that store is unavailable or locked. It refreshes the active connection automatically. `irich logout` revokes the connection and removes its local credential. The CLI connection appears separately in i.rich Connected agents.
+
+The default origin is `https://i.rich`. A profile selects an independent session and an optional saved origin. Only the origin is written to the profile file. Use `--origin` to override it for one invocation.
+
+```sh
+irich --profile staging --origin https://research.example.org profile set
+irich --profile staging profile show --json
+irich --profile staging login
+irich --profile staging logout
+```
+
+Configuration uses the OS user configuration directory under `irich/`. `IRICH_CONFIG_DIR` selects an alternate directory for profile metadata and session lock files. For local HTTPS with a private test CA, pass `--ca-cert /path/to/ca.pem` on each network command. HTTP origins are accepted on literal loopback IP addresses.
+
+## Research
+
+```sh
+irich catalog list --json
+irich catalog schema wallet_positions --json
+irich catalog schema wallet_clusters --kind dataset --version 3 --json
+irich query validate --file sectors.sql
+irich query run --file sectors.sql --params inputs.json --json
+irich query run profitable_wallets --output wallets.parquet
+```
+
+Use a returned opaque ID or a single exact library title for saved queries and Datasets. `query list` and `dataset list` accept the previous page's `next_cursor` as `--cursor`. `query versions` and `dataset versions` take the previous `next_before` as `--before`.
+
+`--spec` takes a full `QuerySpec` JSON file as defined by the [contract](contracts/schemas/QuerySpec.json). Use it to describe named sources, parameters and result metadata. `--file` takes UTF-8 SQL and supplies a minimal definition. `query create --file … --title …` creates a saved query, `query update ID --spec …` replaces its definition and `query get ID --version N` retrieves an available version. `query fork`, `query restore` and `query affected` operate on saved queries. The server decides which definition fields your connection may read.
+
+`--params` takes an object of tagged parameter values such as `{"minimum":{"type":"decimal","value":"1.50"}}`. Integer and fixed-point decimal cells keep their exact string representation in JSON. A normal run waits and displays its first result page. `query run … --detach` returns the run ID immediately. Use `query status RUN_ID --wait`, `query rows RUN_ID --cursor CURSOR`, `query cancel RUN_ID` or `query export RUN_ID --output result.csv`. When polling stops at `--timeout` or on interruption, use the returned ID to check or cancel server work. Review `status`, `issue` and `coverage` for partial work.
+
+Without effective export rights, the service can return a repeatable model-permitted preview of up to 100 rows. A restricted result may offer metadata only. `--json` preserves the server's preview flags and rows. Later pages and files require `research.export` and source permission for local export. No file is committed on refusal or an interrupted transfer. Use `--overwrite` when you want to replace an existing destination after a successful transfer. CSV, JSONL and Parquet formats are inferred from the extension or selected with `--format`.
+
+## Datasets
+
+```sh
+irich query materialize RUN_ID --name wallet_clusters --json
+irich dataset refresh wallet_clusters --json
+irich dataset get wallet_clusters --version 3 --json
+irich dataset versions wallet_clusters --json
+irich dataset preview wallet_clusters --version 3 --json
+irich dataset download wallet_clusters --version 3 --column wallet --column label --output labels.csv
+```
+
+Materialization creates a private Dataset directly from a run. A Dataset tied to a saved definition can be refreshable. `dataset preview --cursor` requires the exact `--version` from the first page. Omit `--column` to let the server choose the currently exportable columns. `dataset copy`, `dataset pin`, `dataset restore` and `dataset affected` expose those version operations subject to your current permissions.
+
+```sh
+irich dataset upload clusters.parquet --name wallet_clusters --schema columns.json --yes --json
+irich dataset update wallet_clusters replacement.parquet --yes --json
+irich dataset append wallet_clusters daily.parquet --yes --json
+irich dataset upsert wallet_clusters corrections.parquet --yes --json
+```
+
+The four commands stream the input for inspection before attempting to create a version. In a terminal, you can review the sample and schema before confirming. For noninteractive use, pass `--yes` to approve the import explicitly, or use `dataset inspect FILE --json` and `dataset commit --file command.json --yes`. The separate commit takes a complete [ImportCommand](contracts/schemas/ImportCommand.json), including the returned upload ID and an operation ID. Reuse that operation ID only for the same command.
+
+A new Dataset can use the inferred schema or take a `DataSchema` JSON file with `--schema`. Declare the key in the schema before using upsert. Update, append and upsert use the current schema unless you provide `--schema`. The service requires browser confirmation for incompatible replacements. `--provenance` accepts author-supplied source and methodology, including references to i.rich exports. Import i.rich CSV exports with `--irich-csv`. For other CSV input, empty fields represent NULL by default. Use `--csv-preserve-empty` for empty strings or set the null marker with `--csv-null`.
+
+## History
+
+```sh
+irich history coverage --wallet ADDRESS --start 2026-11-01 --end 2026-11-07 --json
+irich history start --wallet ADDRESS --start 2026-11-01 --end 2026-11-07 --yes --json
+irich history status JOB_ID --wait --json
+irich history cancel JOB_ID --json
+```
+
+Coverage checks do not schedule work. Backfills need explicit consent and run on the server. Repeat `--wallet` to include additional addresses. Review the resulting coverage before rerunning the query.
+
+## Output and exit codes
+
+`--json` writes one JSON result to stdout. Progress, preview notices and errors use stderr. HTTP errors preserve the service's code, message, retry delay and quota details where available. Validation or syntax failures, denied requests and incomplete transfers return nonzero exit codes.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Success |
+| `2` | Invalid arguments or input |
+| `3` | Authorization, login or credential store error |
+| `4` | Operation denied |
+| `5` | Object unavailable or expired |
+| `6` | Conflict, destination exists or schema confirmation required |
+| `7` | Size, queue, budget or quota limit |
+| `8` | Transport, service, transfer or local I/O error |
+| `9` | Failed or cancelled work, wait timeout or declined confirmation |
+
+## Development
+
+`contracts/` contains the exported Research HTTP v1 schemas, examples and route reference. The initial snapshot comes from server commit `00d4bc6`; update the whole snapshot from the server export when the contract changes.
+
+```sh
+cargo test --locked
+cargo fmt --check
+cargo clippy --locked --all-targets
+```
+
+The integration tests launch the actual binary with a loopback HTTP fixture and an in-memory credential adapter. The adapter is excluded from release builds. It keeps synthetic test credentials out of the user's Keychain.

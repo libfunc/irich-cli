@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HistoryBackfillPreview",
+  "type": "object",
+  "properties": {
+    "coverage": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/HistoryPreviewCoverage"
+      }
+    },
+    "remaining_pages": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "requires_rerun": {
+      "type": "boolean"
+    },
+    "window": {
+      "$ref": "#/$defs/HistoryWindow"
+    }
+  },
+  "required": [
+    "window",
+    "coverage",
+    "remaining_pages",
+    "requires_rerun"
+  ],
+  "$defs": {
+    "HistoryPreviewCoverage": {
+      "description": "Coverage metadata before an explicit command. Timestamps use Unix seconds.",
+      "type": "object",
+      "properties": {
+        "archive_exhausted": {
+          "type": "boolean"
+        },
+        "finalized_through": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "from": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "range_end_exclusive": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "state": {
+          "$ref": "#/$defs/ObservationState"
+        },
+        "through": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "undated": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "wallet": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "wallet",
+        "state",
+        "archive_exhausted",
+        "origins",
+        "reasons"
+      ]
+    },
+    "HistoryWindow": {
+      "description": "A group of Solana wallets and inclusive UTC dates in YYYY-MM-DD format.",
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string"
+        },
+        "wallets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "wallets",
+        "start",
+        "end"
+      ]
+    },
+    "ObservationState": {
+      "type": "string",
+      "enum": [
+        "loading",
+        "ready",
+        "partial",
+        "unavailable"
+      ]
+    }
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchImportImpact",
+  "type": "object",
+  "properties": {
+    "affected": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ResearchAffectedWork"
+      }
+    },
+    "incompatible": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "incompatible",
+    "affected"
+  ],
+  "$defs": {
+    "ResearchAffectedWork": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ResourceKind"
+        },
+        "url": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "version",
+        "url"
+      ]
+    },
+    "ResourceKind": {
+      "type": "string",
+      "enum": [
+        "board",
+        "list",
+        "query",
+        "dataset"
+      ]
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchRestoreQuery",
+  "type": "object",
+  "properties": {
+    "confirm_publication": {
+      "type": "boolean",
+      "default": false
+    },
+    "expected_revision": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "operation_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "expected_revision",
+    "operation_id"
+  ]
+}

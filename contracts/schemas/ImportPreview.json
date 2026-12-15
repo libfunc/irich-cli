@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ImportPreview",
+  "description": "A validated input held for confirmation. Sample cells use the same JSON\nrepresentation as export, including strings for large integers and decimals.",
+  "type": "object",
+  "properties": {
+    "expires_at": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "id": {
+      "$ref": "#/$defs/UploadId"
+    },
+    "rows": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "sample": {
+      "type": "array",
+      "items": true
+    },
+    "schema": {
+      "$ref": "#/$defs/DataSchema"
+    }
+  },
+  "required": [
+    "id",
+    "schema",
+    "rows",
+    "expires_at",
+    "sample"
+  ],
+  "$defs": {
+    "ColumnSpec": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "nullable": {
+          "type": "boolean"
+        },
+        "sensitive": {
+          "type": "boolean",
+          "default": false
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "value_type": {
+          "$ref": "#/$defs/ValueType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value_type",
+        "nullable"
+      ]
+    },
+    "DataSchema": {
+      "type": "object",
+      "properties": {
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ColumnSpec"
+          }
+        },
+        "key": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "columns"
+      ]
+    },
+    "UploadId": {
+      "description": "A server-generated handle to a private, temporary upload.",
+      "type": "string"
+    },
+    "ValueType": {
+      "type": "string",
+      "enum": [
+        "text",
+        "date",
+        "timestamp",
+        "address",
+        "mint",
+        "bool",
+        "address_group",
+        "string_list",
+        "int64",
+        "u_int64",
+        "decimal",
+        "float64"
+      ]
+    }
+  }
+}

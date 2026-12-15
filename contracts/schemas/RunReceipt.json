@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RunReceipt",
+  "type": "object",
+  "properties": {
+    "expires_at": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "id": {
+      "$ref": "#/$defs/RunId"
+    },
+    "proof": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunProof"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "status": {
+      "$ref": "#/$defs/RunStatus"
+    }
+  },
+  "required": [
+    "id",
+    "status",
+    "expires_at"
+  ],
+  "$defs": {
+    "RunId": {
+      "description": "A run identifier carries no authority to access a result.",
+      "type": "string"
+    },
+    "RunProof": {
+      "description": "A short-lived guest capability, returned only in the initial receipt.",
+      "type": "string"
+    },
+    "RunStatus": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "ready",
+        "partial",
+        "failed",
+        "cancelled",
+        "expired"
+      ]
+    }
+  }
+}

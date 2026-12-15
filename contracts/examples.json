@@ -1,0 +1,142 @@
+{
+  "validate": {
+    "format_version": 1,
+    "title": "Example",
+    "methodology": "A deterministic synthetic row.",
+    "sql": "SELECT CAST(42 AS BIGINT) AS amount",
+    "result": {"columns": []}
+  },
+  "save_query": {
+    "expected_revision": 0,
+    "operation_id": "AAAAAAAAAAAAAAAAAAAAAQ",
+    "spec": {
+      "format_version": 1,
+      "title": "Example",
+      "methodology": "A deterministic synthetic row.",
+      "sql": "SELECT CAST(42 AS BIGINT) AS amount",
+      "result": {"columns": []}
+    }
+  },
+  "run_inline": {
+    "input": {
+      "kind": "inline",
+      "spec": {
+        "format_version": 1,
+        "title": "Example",
+        "methodology": "A deterministic synthetic row.",
+        "sql": "SELECT CAST(42 AS BIGINT) AS amount",
+        "result": {"columns": []}
+      }
+    }
+  },
+  "run_saved": {
+    "input": {
+      "kind": "saved",
+      "reference": {"kind": "query", "id": "opaque-query-id", "version": "latest"}
+    }
+  },
+  "ready_preview": {
+    "id": "AAAAAAAAAAAAAAAAAAAAAg",
+    "status": "ready",
+    "expires_at": 1800000000,
+    "schema": {
+      "columns": [{"name": "amount", "value_type": "int64", "nullable": false}]
+    },
+    "rows": [{"amount": "42"}],
+    "coverage": [],
+    "versions": [],
+    "parameters": {},
+    "issue": null,
+    "next_cursor": null,
+    "row_count": 1,
+    "restricted": false,
+    "preview": true,
+    "preview_limited": false,
+    "methodology": "A deterministic synthetic row.",
+    "research_url": null
+  },
+  "import_csv_query": {"format": "csv", "csv_dialect": "irich"},
+  "inspected_upload": {
+    "id": "AAAAAAAAAAAAAAAAAAAAAw",
+    "schema": {
+      "columns": [{"name": "amount", "value_type": "int64", "nullable": false}]
+    },
+    "rows": 1,
+    "expires_at": 1800000000,
+    "sample": [{"amount": "42"}]
+  },
+  "commit_upload": {
+    "upload": "AAAAAAAAAAAAAAAAAAAAAw",
+    "operation_id": "AAAAAAAAAAAAAAAAAAAABA",
+    "expected_revision": 0,
+    "schema": {
+      "columns": [{"name": "amount", "value_type": "int64", "nullable": false}]
+    },
+    "title": "Synthetic data",
+    "mode": "create",
+    "provenance": {"source": "Synthetic fixture", "methodology": "One generated row."}
+  },
+  "export_run": {"kind": "run", "id": "AAAAAAAAAAAAAAAAAAAAAg", "format": "csv"},
+  "request_history": {
+    "operation": "AAAAAAAAAAAAAAAAAAAABQ",
+    "wallets": ["11111111111111111111111111111111"],
+    "start": "2026-11-01",
+    "end": "2026-11-07"
+  },
+  "retryable_error": {
+    "code": "queue_full",
+    "message": "The research queue is full. Retry shortly.",
+    "retry_after_seconds": 2
+  },
+  "quota_error": {
+    "code": "quota_exceeded",
+    "message": "The dataset quota has been reached.",
+    "retry_after_seconds": null,
+    "quota": {
+      "current": {"datasets": 100, "bytes": 1073741824},
+      "limit": {"datasets": 100, "bytes": 2147483648}
+    }
+  },
+  "dataset_usage": {
+    "current": {"datasets": 1, "bytes": 12345},
+    "limit": {"datasets": 100, "bytes": 2147483648}
+  },
+  "cli_whoami": {
+    "user_id": "opaque-user-id",
+    "connection_id": "AAAAAAAAAAAAAAAAAAAAAQ"
+  },
+  "saved_dataset_metadata": {
+    "head": {
+      "reference": {"kind": "dataset", "id": "opaque-dataset-id", "version": "latest"},
+      "visibility": "private",
+      "version": 1,
+      "revision": 1,
+      "title": "Synthetic dataset",
+      "owned": true,
+      "url": "/research/d/opaque-dataset-id"
+    },
+    "version": 1,
+    "schema": {"columns": [{"name": "amount", "value_type": "int64", "nullable": false}]},
+    "rows": 1,
+    "bytes": 12345,
+    "created_at": 1800000000,
+    "source": "research_sql",
+    "methodology": "A deterministic synthetic row.",
+    "coverage": [],
+    "observations": [],
+    "rights": {
+      "display": true,
+      "calculate": true,
+      "model": true,
+      "export": true,
+      "materialize": true,
+      "copy": true,
+      "publish": true
+    },
+    "refreshable": true,
+    "editable": false,
+    "author_supplied": false,
+    "source_query": {"kind": "query", "id": "opaque-query-id", "version": {"version": 1}},
+    "parameters": {}
+  }
+}

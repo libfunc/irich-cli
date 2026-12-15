@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HistoryBackfillRequest",
+  "description": "Explicit command. Retry the same command with the same operation ID.",
+  "type": "object",
+  "properties": {
+    "end": {
+      "type": "string"
+    },
+    "operation": {
+      "type": "string"
+    },
+    "start": {
+      "type": "string"
+    },
+    "wallets": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "operation",
+    "wallets",
+    "start",
+    "end"
+  ]
+}

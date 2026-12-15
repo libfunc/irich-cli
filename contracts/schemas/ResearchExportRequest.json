@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchExportRequest",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/ResearchFileFormat"
+        },
+        "id": {
+          "$ref": "#/$defs/RunId"
+        },
+        "kind": {
+          "type": "string",
+          "const": "run"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "format"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "columns": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "format": {
+          "$ref": "#/$defs/ResearchFileFormat"
+        },
+        "kind": {
+          "type": "string",
+          "const": "dataset"
+        },
+        "reference": {
+          "$ref": "#/$defs/ResearchRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "reference",
+        "format"
+      ]
+    }
+  ],
+  "$defs": {
+    "ResearchFileFormat": {
+      "type": "string",
+      "enum": [
+        "csv",
+        "jsonl",
+        "parquet"
+      ]
+    },
+    "ResearchRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "query"
+            },
+            "version": {
+              "$ref": "#/$defs/VersionSelector"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "version"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "dataset"
+            },
+            "version": {
+              "$ref": "#/$defs/VersionSelector"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "version"
+          ]
+        }
+      ]
+    },
+    "RunId": {
+      "description": "A run identifier carries no authority to access a result.",
+      "type": "string"
+    },
+    "VersionSelector": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "latest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "version"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchApiError",
+  "type": "object",
+  "properties": {
+    "code": {
+      "type": "string"
+    },
+    "message": {
+      "type": "string"
+    },
+    "quota": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ResearchQuotaView"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "retry_after_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "code",
+    "message"
+  ],
+  "$defs": {
+    "ResearchQuotaView": {
+      "type": "object",
+      "properties": {
+        "current": {
+          "$ref": "#/$defs/ResearchUsage"
+        },
+        "limit": {
+          "$ref": "#/$defs/ResearchUsage"
+        }
+      },
+      "required": [
+        "current",
+        "limit"
+      ]
+    },
+    "ResearchUsage": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "datasets": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "datasets",
+        "bytes"
+      ]
+    }
+  }
+}

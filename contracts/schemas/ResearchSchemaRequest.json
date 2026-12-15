@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResearchSchemaRequest",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/ResearchSchemaKind"
+    },
+    "version": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "default": null,
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "id"
+  ],
+  "$defs": {
+    "ResearchSchemaKind": {
+      "type": "string",
+      "enum": [
+        "builtin",
+        "projection",
+        "query",
+        "dataset"
+      ]
+    }
+  }
+}
