@@ -67,6 +67,36 @@ fn connected_test_vault_requires_an_isolated_localhost_profile() {
     assert!(output.status.success(), "{:?}", output.stderr);
 }
 
+#[test]
+#[cfg(not(debug_assertions))]
+fn release_rejects_the_connected_test_vault_before_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new();
+    let origin = server.url();
+    let start = server
+        .mock("POST", "/api/connected/pair/start")
+        .expect(0)
+        .create();
+
+    for opt_in in ["1", ""] {
+        let output = cli_command(dir.path(), &origin, "connected-test-wire")
+            .env("IRICH_CONNECTED_TEST_VAULT", opt_in)
+            .args(["pair", "--account", "fixture-account"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            error["message"],
+            "The Connected test vault requires a debug CLI."
+        );
+    }
+    start.assert();
+
+    let status = cli(dir.path(), &origin, "connected-test-wire", &["status"]);
+    assert!(status.status.success(), "{:?}", status.stderr);
+}
+
 #[cfg(target_os = "linux")]
 fn response(output: &Output) -> Value {
     assert!(

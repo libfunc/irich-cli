@@ -445,6 +445,12 @@ enum HistoryCommand {
 
 impl Cli {
     pub fn execute(&self) -> Result<()> {
+        #[cfg(not(debug_assertions))]
+        if std::env::var_os("IRICH_CONNECTED_TEST_VAULT").is_some() {
+            return Err(Error::usage(
+                "The Connected test vault requires a debug CLI.",
+            ));
+        }
         let profile = Profile::load(&self.profile, self.origin.as_deref())?;
         let value = match &self.command {
             #[cfg(any(target_os = "linux", target_os = "macos"))]

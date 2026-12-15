@@ -134,7 +134,7 @@ Run the live fixture from the i.rich `front/` directory.
 IRICH_CONNECTED_TEST_CLI="$CLI_BIN" bash scripts/account-live.sh
 ```
 
-The local fixture opts in with `IRICH_CONNECTED_TEST_VAULT=1`, an absolute temporary `IRICH_CONFIG_DIR`, a `connected-test-…` profile and an `https://localhost:<port>` origin. Bridge HTTP and WSS connect directly to IPv4 loopback with normal TLS validation. Pairing writes the fixture credential to owner-only state under the temporary configuration directory. Use the same settings for `bridge run` and `bridge unpair`. Release builds use the regular device credential stores.
+The local fixture opts in with `IRICH_CONNECTED_TEST_VAULT=1`, an absolute temporary `IRICH_CONFIG_DIR`, a `connected-test-…` profile and an `https://localhost:<port>` origin. Bridge HTTP and WSS connect directly to IPv4 loopback with normal TLS validation. Pairing writes the fixture credential to owner-only state under the temporary configuration directory. Use the same settings for `bridge run` and `bridge unpair`. Release builds reject any explicit `IRICH_CONNECTED_TEST_VAULT` before accessing credentials or the network.
 
 ## Local Claude Code bridge
 
