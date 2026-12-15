@@ -156,6 +156,42 @@
       ]
     }
   },
+  "custom_agent_catalog": {
+    "major": 1,
+    "minor": 0,
+    "id": "SkpKSkpKSkpKSkpKSkpKSg",
+    "type": "agent_catalog",
+    "payload": {
+      "agents": [
+        {
+          "id": "AgICAgICAgICAgICAgICAg",
+          "name": "Research",
+          "harness": "codex",
+          "version": "0.177.4",
+          "workspace_alias": "Research",
+          "profile": "custom",
+          "capabilities": {
+            "new": true,
+            "attach_live": true,
+            "resume_same": true,
+            "terminal": true,
+            "correlate_turns": true,
+            "approvals": true,
+            "interrupt": true,
+            "profiles": [
+              "custom"
+            ]
+          },
+          "profile_revision": "1",
+          "model": "fixture/provider-model",
+          "custom_mcp": {
+            "scope": "configuration",
+            "servers_configured": true
+          }
+        }
+      ]
+    }
+  },
   "agent_removed": {
     "major": 1,
     "minor": 0,
@@ -287,6 +323,28 @@
         "sandbox": "workspace_write",
         "approvals": "never",
         "model": "gpt-5.4"
+      }
+    }
+  },
+  "custom_conversation_offer": {
+    "major": 1,
+    "minor": 0,
+    "id": "S0tLS0tLS0tLS0tLS0tLSw",
+    "type": "conversation_offer",
+    "payload": {
+      "agent_id": "AgICAgICAgICAgICAgICAg",
+      "source_id": "Dg4ODg4ODg4ODg4ODg4ODg",
+      "label": "Open research",
+      "profile": "custom",
+      "expires_at": "2026-12-15T14:10:00Z",
+      "access": {
+        "sandbox": "read_only",
+        "approvals": "on_request",
+        "model": "fixture/provider-model"
+      },
+      "mcp": {
+        "scope": "conversation",
+        "tools_available": true
       }
     }
   },

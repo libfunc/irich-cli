@@ -75,6 +75,12 @@
     "create_chat": {
       "$ref": "#/$defs/CreateChatRequest"
     },
+    "custom_agent_catalog": {
+      "$ref": "#/$defs/Envelope"
+    },
+    "custom_conversation_offer": {
+      "$ref": "#/$defs/Envelope"
+    },
     "decide_approval": {
       "$ref": "#/$defs/DecideApprovalRequest"
     },
@@ -254,6 +260,7 @@
     "agent_ceiling_update",
     "revoke",
     "agent_catalog",
+    "custom_agent_catalog",
     "agent_removed",
     "chats",
     "offers",
@@ -265,6 +272,7 @@
     "delete_chat",
     "delete_history",
     "conversation_offer",
+    "custom_conversation_offer",
     "start_session",
     "bridge_turn",
     "command_stage",
@@ -324,6 +332,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/LocalAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "custom_mcp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpAccess"
             },
             {
               "type": "null"
@@ -485,6 +503,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/LocalAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "custom_mcp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpAccess"
             },
             {
               "type": "null"
@@ -1507,6 +1535,16 @@
         },
         "label": {
           "type": "string"
+        },
+        "mcp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "profile": {
           "$ref": "#/$defs/AgentProfile"
@@ -2768,6 +2806,58 @@
       "type": "string",
       "pattern": "^[a-zA-Z0-9_-]{21}[AQgw]$"
     },
+    "McpAccess": {
+      "description": "Safe MCP presence and the scope where the harness can confirm it.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "type": "string",
+              "const": "conversation"
+            },
+            "tools_available": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "tools_available"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "type": "string",
+              "const": "configuration"
+            },
+            "servers_configured": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "servers_configured"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope"
+          ]
+        }
+      ]
+    },
     "MessageRole": {
       "type": "string",
       "enum": [
@@ -2802,6 +2892,16 @@
         },
         "label": {
           "type": "string"
+        },
+        "mcp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "profile": {
           "$ref": "#/$defs/AgentProfile"
