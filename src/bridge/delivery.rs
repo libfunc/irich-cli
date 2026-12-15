@@ -198,7 +198,7 @@ pub(super) struct RelayJournal {
     pub(super) commands: BTreeMap<String, CommandAddress>,
     pub(super) outbox: Vec<Outgoing>,
     #[serde(default)]
-    pub(super) agents: BTreeMap<String, u64>,
+    pub(super) acknowledged_agents: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -252,7 +252,7 @@ impl RelayJournal {
             sessions: BTreeMap::new(),
             commands: BTreeMap::new(),
             outbox: Vec::new(),
-            agents: BTreeMap::new(),
+            acknowledged_agents: BTreeMap::new(),
         })
     }
 
@@ -323,23 +323,42 @@ impl RelayJournal {
             }
             host.acknowledge(position)?;
         }
-        self.retire(index)
+        self.retire(index, true)
     }
 
-    fn retire(&mut self, index: usize) -> Result<()> {
+    fn retire(&mut self, index: usize, acknowledged: bool) -> Result<()> {
         let retired = self.outbox.remove(index);
-        if retired.frame.kind == "agent_removed"
-            && let Some(agent) = retired.frame.payload["id"].as_str()
-            && self.agents.get(agent).is_some_and(|revision| {
-                retired.frame.payload["profile_revision"]
-                    .as_str()
-                    .and_then(super::client::counter)
-                    == Some(*revision)
-            })
-        {
-            self.agents.remove(agent);
+        match retired.frame.kind.as_str() {
+            "agent_catalog" if acknowledged => {
+                for (id, revision) in catalog_revisions(&retired.frame) {
+                    let known = self.acknowledged_agents.entry(id.to_owned()).or_default();
+                    *known = (*known).max(revision);
+                }
+            }
+            "agent_removed"
+                if let Some(agent) = retired.frame.payload["id"].as_str()
+                    && self.acknowledged_agents.get(agent).is_some_and(|revision| {
+                        retired.frame.payload["profile_revision"]
+                            .as_str()
+                            .and_then(super::client::counter)
+                            == Some(*revision)
+                    }) =>
+            {
+                self.acknowledged_agents.remove(agent);
+            }
+            _ => {}
         }
         self.save()
+    }
+
+    pub(super) fn pending_agent(&self, id: &str) -> bool {
+        self.outbox
+            .iter()
+            .any(|entry| match entry.frame.kind.as_str() {
+                "agent_catalog" => catalog_revisions(&entry.frame).any(|(agent, _)| agent == id),
+                "agent_removed" => entry.frame.payload["id"] == id,
+                _ => false,
+            })
     }
 
     pub(super) fn reject(&mut self, state: &StateDir, frame: &Frame) -> Result<()> {
@@ -361,7 +380,7 @@ impl RelayJournal {
         {
             host.acknowledge(position)?;
         }
-        self.retire(index)
+        self.retire(index, false)
     }
 
     pub(super) fn project_spool(
@@ -424,6 +443,19 @@ impl RelaySession {
             && self.agent_id == current.agent_id
             && self.source_id == current.source_id
     }
+}
+
+fn catalog_revisions(frame: &Frame) -> impl Iterator<Item = (&str, u64)> {
+    frame.payload["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|agent| {
+            Some((
+                agent["id"].as_str()?,
+                super::client::counter(agent["profile_revision"].as_str()?)?,
+            ))
+        })
 }
 
 pub(super) fn command_key(session: &str, command: &str) -> String {

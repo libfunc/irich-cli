@@ -14,13 +14,19 @@ const DEVICE_ID: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
 const DEVICE_SECRET: &str = "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg";
 
 fn cli(dir: &Path, origin: &str, profile: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_irich"))
-        .env_remove("IRICH_TEST_SESSION_URL")
-        .env("IRICH_CONFIG_DIR", dir)
-        .args(["--origin", origin, "--profile", profile, "--json", "bridge"])
+    cli_command(dir, origin, profile)
         .args(args)
         .output()
         .unwrap()
+}
+
+fn cli_command(dir: &Path, origin: &str, profile: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_irich"));
+    command
+        .env_remove("IRICH_TEST_SESSION_URL")
+        .env("IRICH_CONFIG_DIR", dir)
+        .args(["--origin", origin, "--profile", profile, "--json", "bridge"]);
+    command
 }
 
 #[cfg(target_os = "linux")]
@@ -193,4 +199,149 @@ fn terminal_only_receipt_keeps_the_original_approval_address() {
     assert_eq!(receipt["turn_id"], card["turn_id"]);
     assert_eq!(receipt["request_id"], card["request_id"]);
     assert_eq!(card["status"], "continue_in_terminal");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn reconnect_replays_pending_catalog_before_withdrawing_a_removed_agent() {
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write,
+        net::{TcpListener, TcpStream},
+        os::unix::fs::OpenOptionsExt,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    use tungstenite::{Message, WebSocket};
+
+    fn read(ws: &mut WebSocket<TcpStream>) -> Value {
+        let message = ws.read().unwrap();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    fn send(ws: &mut WebSocket<TcpStream>, id: &Value, kind: &str, payload: Value) {
+        ws.send(Message::text(
+            json!({"id":id,"major":1,"minor":0,"type":kind,"payload":payload}).to_string(),
+        ))
+        .unwrap();
+    }
+
+    let state = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    response(&cli(state.path(), &origin, "fixture", &["status"]));
+    let folder = fs::read_dir(state.path().join("bridge"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let write_state = |name: &str, value: Value| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(folder.join(name))
+            .unwrap();
+        write!(file, "{value}").unwrap();
+    };
+    write_state(
+        "device.json",
+        json!({"id":DEVICE_ID,"account":"Fixture","storage":"file"}),
+    );
+    write_state("device.secret", json!(DEVICE_SECRET));
+
+    let examples: Value =
+        serde_json::from_str(include_str!("../contracts/connected/examples.json")).unwrap();
+    let mut pending = examples["agent_catalog"].clone();
+    let agent = pending["payload"]["agents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    pending["payload"]["agents"][0]["profile_revision"] = json!("2");
+    write_state(
+        "relay.json",
+        json!({
+            "device":DEVICE_ID,"sessions":{},"commands":{},
+            "outbox":[{"frame":pending,"position":null}],"acknowledged_agents":{(agent.clone()):1}
+        }),
+    );
+
+    let server = thread::spawn(move || {
+        for attempt in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let hello = read(&mut ws);
+            assert_eq!(hello["type"], "bridge_hello");
+            send(
+                &mut ws,
+                &hello["id"],
+                "bridge_welcome",
+                json!({"bindings":[],"pending":[]}),
+            );
+            assert_eq!(read(&mut ws), pending);
+            if attempt == 0 {
+                // Drop the write before the server commits revision two.
+                continue;
+            }
+            let reconcile = read(&mut ws);
+            assert_eq!(reconcile["type"], "bridge_reconcile");
+            send(
+                &mut ws,
+                &reconcile["id"],
+                "event_receipt",
+                json!({"id":pending["id"],"replay":false}),
+            );
+            send(&mut ws, &reconcile["id"], "bridge_ready", json!({}));
+            let removal = read(&mut ws);
+            assert_eq!(removal["type"], "agent_removed");
+            assert_eq!(
+                removal["payload"],
+                json!({"id":agent,"profile_revision":"2"})
+            );
+            send(
+                &mut ws,
+                &reconcile["id"],
+                "event_receipt",
+                json!({"id":removal["id"],"replay":false}),
+            );
+            send(
+                &mut ws,
+                &reconcile["id"],
+                "error",
+                json!({"code":"connected_disabled","message":"fixture complete"}),
+            );
+        }
+    });
+    let mut device = cli_command(state.path(), &origin, "fixture")
+        .arg("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while device.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if device.try_wait().unwrap().is_none() {
+        device.kill().unwrap();
+        let output = device.wait_with_output().unwrap();
+        panic!(
+            "The device failed to complete reconciliation: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let result = device.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert!(!result.status.success());
+    let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(error["code"], "connected_disabled");
+    let stored: Value =
+        serde_json::from_slice(&fs::read(folder.join("relay.json")).unwrap()).unwrap();
+    assert_eq!(stored["outbox"], json!([]));
+    assert_eq!(stored["acknowledged_agents"], json!({}));
 }

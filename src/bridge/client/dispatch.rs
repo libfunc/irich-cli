@@ -299,6 +299,12 @@ pub(in crate::bridge) fn drive(
         };
         match frame.kind.as_str() {
             "event_receipt" => {
+                if journal.outbox.iter().any(|entry| {
+                    frame.payload["id"] == entry.frame.id
+                        && matches!(entry.frame.kind.as_str(), "agent_catalog" | "agent_removed")
+                }) {
+                    next_catalog = Instant::now();
+                }
                 if accept_receipt(client.state, journal, &frame, &mut bindings)? {
                     tools.set_bindings(&bindings);
                 }
@@ -579,31 +585,16 @@ fn publish_catalog(
     catalog: Vec<(AgentConfig, Capabilities)>,
     known_offers: &mut BTreeSet<String>,
 ) -> Result<()> {
-    let agents: BTreeMap<_, _> = catalog
-        .iter()
-        .map(|(agent, _)| (agent.id.clone(), agent.revision))
+    let current: BTreeMap<_, _> = state
+        .agents()?
+        .into_iter()
+        .map(|agent| (agent.id, agent.revision))
         .collect();
-    for frame in queue_removed_agents(journal, &agents)? {
+    for frame in queue_removed_agents(journal, &current)? {
         socket.send(&frame)?;
     }
-    // Track published identities before the corresponding socket write. If the
-    // bridge disappears during the write, its next catalog still removes them.
-    journal.agents.extend(agents);
-    journal.save()?;
-    for agents in catalog.chunks(128) {
-        let announcements: Vec<_> = agents.iter().filter(|(agent, _)| state.agent_is_current(agent))
-            .map(|(agent, cap)| json!({
-                "id":agent.id,"name":agent.name,"harness":agent.harness,"version":cap.version.as_deref().unwrap_or("unavailable"),
-                "workspace_alias":agent.workspace_alias,"profile":agent.mode,"profile_revision":agent.revision.to_string(),
-                "capabilities":{"new":cap.new,"attach_live":cap.attach_live,"resume_same":cap.resume_same,"terminal":cap.terminal,
-                    "correlate_turns":cap.correlate_turns,"approvals":cap.approvals,"interrupt":cap.interrupt,"profiles":cap.profiles},
-            })).collect();
-        if !announcements.is_empty() {
-            socket.send(&Frame::new(
-                "agent_catalog",
-                json!({"agents":announcements}),
-            )?)?;
-        }
+    for frame in queue_catalog(journal, &current, &catalog)? {
+        socket.send(&frame)?;
     }
     for offer in state.offers()? {
         if known_offers.contains(&offer.id) {
@@ -630,19 +621,43 @@ fn publish_catalog(
     Ok(())
 }
 
+fn queue_catalog(
+    journal: &mut RelayJournal,
+    current: &BTreeMap<String, u64>,
+    catalog: &[(AgentConfig, Capabilities)],
+) -> Result<Vec<Frame>> {
+    let mut frames = Vec::new();
+    for agents in catalog.chunks(128) {
+        let announcements: Vec<_> = agents.iter()
+            .filter(|(agent, _)| current.get(&agent.id) == Some(&agent.revision)
+                && !journal.pending_agent(&agent.id)
+                && journal.acknowledged_agents.get(&agent.id).is_none_or(|known| *known < agent.revision))
+            .map(|(agent, cap)| json!({
+                "id":agent.id,"name":agent.name,"harness":agent.harness,"version":cap.version.as_deref().unwrap_or("unavailable"),
+                "workspace_alias":agent.workspace_alias,"profile":agent.mode,"profile_revision":agent.revision.to_string(),
+                "capabilities":{"new":cap.new,"attach_live":cap.attach_live,"resume_same":cap.resume_same,"terminal":cap.terminal,
+                    "correlate_turns":cap.correlate_turns,"approvals":cap.approvals,"interrupt":cap.interrupt,"profiles":cap.profiles},
+            })).collect();
+        if !announcements.is_empty() {
+            let frame = Frame::new("agent_catalog", json!({"agents":announcements}))?;
+            journal.enqueue(Outgoing {
+                frame: frame.clone(),
+                position: None,
+            })?;
+            frames.push(frame);
+        }
+    }
+    Ok(frames)
+}
+
 fn queue_removed_agents(
     journal: &mut RelayJournal,
     current: &BTreeMap<String, u64>,
 ) -> Result<Vec<Frame>> {
     let removed = journal
-        .agents
+        .acknowledged_agents
         .iter()
-        .filter(|(id, _)| {
-            !current.contains_key(*id)
-                && !journal.outbox.iter().any(|entry| {
-                    entry.frame.kind == "agent_removed" && entry.frame.payload["id"] == **id
-                })
-        })
+        .filter(|(id, _)| !current.contains_key(*id) && !journal.pending_agent(id))
         .map(|(id, revision)| (id.clone(), *revision))
         .collect::<Vec<_>>();
     let mut frames = Vec::new();
@@ -1018,6 +1033,97 @@ mod tests {
     use crate::auth::Profile;
 
     #[test]
+    fn a_removed_agent_waits_for_the_pending_catalog_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile::fixture("http://127.0.0.1:1", temp.path().to_owned());
+        let state = StateDir::open(&profile).unwrap();
+        let device = journal::random_id().unwrap();
+        let agent = journal::random_id().unwrap();
+        let mut journal = RelayJournal::open(&state, &device).unwrap();
+        journal.acknowledged_agents.insert(agent.clone(), 1);
+        let pending = Frame::new(
+            "agent_catalog",
+            json!({
+                "agents":[{"id":agent,"profile_revision":"2"}]
+            }),
+        )
+        .unwrap();
+        journal
+            .enqueue(Outgoing {
+                frame: pending.clone(),
+                position: None,
+            })
+            .unwrap();
+
+        assert!(
+            queue_removed_agents(&mut journal, &BTreeMap::new())
+                .unwrap()
+                .is_empty()
+        );
+        drop(journal);
+        let mut journal = RelayJournal::open(&state, &device).unwrap();
+        assert_eq!(journal.outbox[0].frame.id, pending.id);
+        let receipt = Frame::new("event_receipt", json!({"id":pending.id,"replay":false})).unwrap();
+        journal.receipt(&state, &receipt).unwrap();
+        let removal = queue_removed_agents(&mut journal, &BTreeMap::new())
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(removal.payload["profile_revision"], "2");
+    }
+
+    #[test]
+    fn a_superseding_profile_waits_for_the_frozen_catalog_and_skips_stale_scans() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile::fixture("http://127.0.0.1:1", temp.path().to_owned());
+        let state = StateDir::open(&profile).unwrap();
+        let device = journal::random_id().unwrap();
+        let id = journal::random_id().unwrap();
+        let mut store = RelayJournal::open(&state, &device).unwrap();
+        store.acknowledged_agents.insert(id.clone(), 1);
+        let config = |revision| {
+            serde_json::from_value::<AgentConfig>(json!({
+                "id":id,"alias":"fixture","name":"Fixture","workspace":temp.path(),
+                "workspace_alias":"Fixture","mode":"custom","harness":"codex","binary":"/bin/false",
+                "revision":revision
+            }))
+            .unwrap()
+        };
+        let snapshot = |revision| [(config(revision), Capabilities::default())];
+        let current = |revision| BTreeMap::from([(id.clone(), revision)]);
+
+        assert!(
+            queue_catalog(&mut store, &current(3), &snapshot(2))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.acknowledged_agents[&id], 1);
+        let pending = queue_catalog(&mut store, &current(2), &snapshot(2))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(store.acknowledged_agents[&id], 1);
+        assert!(
+            queue_catalog(&mut store, &current(3), &snapshot(3))
+                .unwrap()
+                .is_empty()
+        );
+
+        let receipt = Frame::new("event_receipt", json!({"id":pending.id,"replay":false})).unwrap();
+        store.receipt(&state, &receipt).unwrap();
+        assert_eq!(store.acknowledged_agents[&id], 2);
+        assert!(
+            queue_catalog(&mut store, &current(3), &snapshot(2))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            queue_catalog(&mut store, &current(3), &snapshot(3)).unwrap()[0].payload["agents"][0]["profile_revision"],
+            "3"
+        );
+    }
+
+    #[test]
     fn agent_removal_keeps_its_identity_until_relay_receipt() {
         let temp = tempfile::tempdir().unwrap();
         let profile = Profile::fixture("http://127.0.0.1:1", temp.path().to_owned());
@@ -1025,7 +1131,7 @@ mod tests {
         let device = journal::random_id().unwrap();
         let retired = journal::random_id().unwrap();
         let mut journal = RelayJournal::open(&state, &device).unwrap();
-        journal.agents.insert(retired.clone(), 3);
+        journal.acknowledged_agents.insert(retired.clone(), 3);
         let frames = queue_removed_agents(&mut journal, &BTreeMap::new()).unwrap();
         let frame = &frames[0];
         assert_eq!(frame.payload, json!({"id":retired,"profile_revision":"3"}));
@@ -1040,7 +1146,7 @@ mod tests {
         );
         let receipt = Frame::new("event_receipt", json!({"id":frame.id,"replay":false})).unwrap();
         journal.receipt(&state, &receipt).unwrap();
-        assert!(!journal.agents.contains_key(&retired));
+        assert!(!journal.acknowledged_agents.contains_key(&retired));
         assert!(journal.outbox.is_empty());
     }
 
