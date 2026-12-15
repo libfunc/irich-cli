@@ -532,6 +532,7 @@ fn dataset_download_resolves_a_title_across_pages_and_projects_the_pinned_versio
             "/api/research/datasets/Synthetic%20dataset?version=3",
         )
         .with_status(404)
+        .with_body(r#"{"code":"not_found","message":"The resource is unavailable.","retry_after_seconds":null}"#)
         .create();
     let first = http
         .mock("GET", "/api/research/datasets")
@@ -807,4 +808,38 @@ fn dataset_preview_includes_the_pinned_version_in_the_continuation() {
     assert_eq!(success(output), page);
     credential.assert();
     pinned.assert();
+}
+
+#[test]
+fn unavailable_dataset_version_does_not_select_an_unrelated_title() {
+    let mut http = Server::new();
+    let temp = tempfile::tempdir().unwrap();
+    let credential = session(&mut http);
+    let error = json!({"code":"version_unavailable", "message":"The selected version is unavailable.",
+        "retry_after_seconds":null});
+    let pinned = http
+        .mock("GET", "/api/research/datasets/opaque-dataset-id?version=3")
+        .with_status(404)
+        .with_body(error.to_string())
+        .create();
+    let library = http.mock("GET", "/api/research/datasets")
+        .with_body(r#"{"items":[{"id":"other-dataset-id","kind":"dataset","title":"opaque-dataset-id","version":3,"visibility":"private"}]}"#).create();
+    let other = http
+        .mock("GET", "/api/research/datasets/other-dataset-id?version=3")
+        .with_body(r#"{"head":{"title":"opaque-dataset-id"},"version":3}"#)
+        .create();
+    let output = command(&http.url(), &http.url(), &temp)
+        .args(["dataset", "get", "opaque-dataset-id", "--version", "3"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+        error
+    );
+    assert!(!library.matched());
+    assert!(!other.matched());
+    pinned.assert();
+    credential.assert();
 }

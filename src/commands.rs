@@ -785,7 +785,7 @@ fn resolve(
 ) -> Result<(String, Value)> {
     match get(selector) {
         Ok(value) => return Ok((selector.to_owned(), value)),
-        Err(error) if error.exit == 5 => (),
+        Err(error) if error.is_object_not_found() => (),
         Err(error) => return Err(error),
     }
     let mut found = None;

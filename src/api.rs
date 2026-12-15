@@ -16,6 +16,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub struct Error {
     pub exit: u8,
+    status: Option<StatusCode>,
     body: Box<Value>,
 }
 
@@ -23,6 +24,7 @@ impl Error {
     pub fn new(exit: u8, code: &str, message: impl Into<String>) -> Self {
         Self {
             exit,
+            status: None,
             body: Box::new(
                 json!({"code": code, "message": message.into(), "retry_after_seconds": null}),
             ),
@@ -54,24 +56,30 @@ impl Error {
         };
         let body = read_response(response)
             .ok()
-            .filter(|value| value["code"].is_string() && value["message"].is_string());
-        match body {
-            Some(body) => Self {
-                exit,
-                body: Box::new(body),
-            },
-            None => Self::new(
-                exit,
-                "http_error",
-                format!("The service returned HTTP {}.", status.as_u16()),
-            ),
+            .filter(|value| value["code"].is_string() && value["message"].is_string())
+            .unwrap_or_else(|| {
+                json!({
+                    "code": "http_error",
+                    "message": format!("The service returned HTTP {}.", status.as_u16()),
+                    "retry_after_seconds": null
+                })
+            });
+        Self {
+            exit,
+            status: Some(status),
+            body: Box::new(body),
         }
+    }
+
+    pub fn is_object_not_found(&self) -> bool {
+        self.status == Some(StatusCode::NOT_FOUND) && self.body["code"] == "not_found"
     }
 
     pub fn from_work(issue: &Value, fallback: &str) -> Self {
         if issue["code"].is_string() && issue["message"].is_string() {
             Self {
                 exit: 9,
+                status: None,
                 body: Box::new(issue.clone()),
             }
         } else {
